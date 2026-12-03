@@ -153,7 +153,25 @@ export async function reportSubtitleIssue(
   });
   if (!media)
     throw new SubtitleReportError(404, 'Media is not known to Seerr.');
-  // Jellyfin identity verification is complete before acquiring the write lock.
+  return submitSubtitleIssue(
+    media,
+    user,
+    target.season,
+    target.episode,
+    `Subtitle issue reported for: ${target.description} – ${applicationUrl.replace(/\/$/, '')}/${target.mediaType === MediaType.MOVIE ? 'movie' : 'tv'}/${target.tmdbId}\nJellyfin item ID: ${itemId}`,
+    db
+  );
+}
+
+/** Shared atomic submission for Jellyfin Web and opt-in native Seerr clients. */
+export async function submitSubtitleIssue(
+  media: Media,
+  user: User,
+  season: number,
+  episode: number,
+  message: string,
+  db: DataSource = dataSource
+): Promise<{ status: 'created' | 'already-reported' }> {
   // Normal issue/comment subscribers retain their existing notification path.
   const transaction = async (manager: EntityManager) => {
     // PostgreSQL locks the stable parent, even when no issue exists yet.
@@ -176,8 +194,8 @@ export async function reportSubtitleIssue(
         media: { id: media.id },
         issueType: IssueType.SUBTITLES,
         status: IssueStatus.OPEN,
-        problemSeason: target.season,
-        problemEpisode: target.episode,
+        problemSeason: season,
+        problemEpisode: episode,
       },
       loadEagerRelations: false,
     });
@@ -186,9 +204,9 @@ export async function reportSubtitleIssue(
       media,
       createdBy: user,
       issueType: IssueType.SUBTITLES,
-      problemSeason: target.season,
-      problemEpisode: target.episode,
-      message: `Subtitle issue reported for: ${target.description} – ${applicationUrl.replace(/\/$/, '')}/${target.mediaType === MediaType.MOVIE ? 'movie' : 'tv'}/${target.tmdbId}\nJellyfin item ID: ${itemId}`,
+      problemSeason: season,
+      problemEpisode: episode,
+      message,
     });
     // Do not disclose another reporter's issue, comments or identity.
     return { status: 'created' as const };

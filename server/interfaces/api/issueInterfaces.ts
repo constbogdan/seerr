@@ -13,4 +13,6 @@ export type IssueRequestBody = {
   problemSeason?: number;
   problemEpisode?: number;
   userId?: number;
+  /** Opt in to atomic open-subtitle-issue deduplication. Ordinary POST /issue is unchanged. */
+  idempotentSubtitle?: boolean;
 };

@@ -2140,7 +2140,11 @@ components:
         - initialized
         - plexClientIdentifier
         - freshEnabled
+        - nativeSubtitleIssueIdempotency
       properties:
+        nativeSubtitleIssueIdempotency:
+          type: boolean
+          description: Existing POST /issue supports opt-in atomic subtitle deduplication
         initialized:
           type: boolean
           example: false
@@ -11168,7 +11172,13 @@ paths:
     post:
       summary: Create new issue
       description: |
-        Creates a new issue
+        Creates a new issue. Set idempotentSubtitle=true only for a subtitle
+        issue submitted as the current authenticated user. In that mode, the
+        server atomically matches an existing open subtitle issue by mediaId,
+        problemSeason and problemEpisode (omitted coordinates mean 0). It
+        returns 201 {status: created} or 200 {status: already-reported},
+        without exposing another reporter's issue. Ordinary callers retain
+        the existing 201 Issue response and duplicate behavior.
       tags:
         - issue
       requestBody:
@@ -11183,17 +11193,43 @@ paths:
                 message:
                   type: string
                 mediaId:
-                  type: number
+                  type: integer
+                problemSeason:
+                  type: integer
+                  minimum: 0
+                problemEpisode:
+                  type: integer
+                  minimum: 0
+                idempotentSubtitle:
+                  type: boolean
+                  default: false
                 userId:
                   type: number
                   nullable: true
       responses:
-        '201':
-          description: Succesfully created the issue
+        '200':
+          description: Existing open subtitle issue for the same scope (opt-in mode only)
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Issue'
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [already-reported]
+        '201':
+          description: Created issue (ordinary mode) or created subtitle report (opt-in mode)
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Issue'
+                  - type: object
+                    required: [status]
+                    properties:
+                      status:
+                        type: string
+                        enum: [created]
 
   /issue/count:
     get:

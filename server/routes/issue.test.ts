@@ -1,7 +1,8 @@
+import csurf from '@dr.pogodin/csurf';
 import assert from 'node:assert/strict';
 import { before, beforeEach, describe, it, mock } from 'node:test';
 
-import { IssueType } from '@server/constants/issue';
+import { IssueStatus, IssueType } from '@server/constants/issue';
 import { MediaStatus, MediaType } from '@server/constants/media';
 import { getRepository } from '@server/datasource';
 import Issue from '@server/entity/Issue';
@@ -17,6 +18,7 @@ import {
   assertNoCredentials,
   seedUserSettings,
 } from '@server/test/userSettings';
+import cookieParser from 'cookie-parser';
 import type { Express } from 'express';
 import express from 'express';
 import session from 'express-session';
@@ -110,6 +112,214 @@ async function seedMedia() {
 }
 
 describe('POST /issue', () => {
+  it('advertises the opt-in contract and denies an unauthenticated submission', async () => {
+    assert.equal(
+      getSettings().fullPublicSettings.nativeSubtitleIssueIdempotency,
+      true
+    );
+    const media = await seedMedia();
+    const denied = await request(app).post('/issue').send({
+      mediaId: media.id,
+      issueType: IssueType.SUBTITLES,
+      message: 'Subtitle issue reported from Mosaic.',
+      idempotentSubtitle: true,
+    });
+    assert.equal(denied.status, 403);
+    assert.equal(await getRepository(Issue).count(), 0);
+  });
+
+  it('uses the ordinary Seerr cookie session and CSRF header when protection is enabled', async () => {
+    const protectedApp = express();
+    protectedApp.use(express.json());
+    protectedApp.use(cookieParser());
+    protectedApp.use(csurf({ cookie: { key: '_csrf', path: '/' } }));
+    protectedApp.get('/settings/public', (req, res) =>
+      res.json({ csrfToken: req.csrfToken() })
+    );
+    protectedApp.use(
+      session({
+        secret: 'test-secret',
+        resave: false,
+        saveUninitialized: false,
+      })
+    );
+    protectedApp.use(checkUser);
+    protectedApp.use('/auth', authRoutes);
+    protectedApp.use('/issue', issueRoutes);
+    const media = await seedMedia();
+    const agent = request.agent(protectedApp);
+    const token = (await agent.get('/settings/public')).body.csrfToken;
+    const priorLocalLogin = getSettings().main.localLogin;
+    getSettings().main.localLogin = true;
+    try {
+      const login = await agent
+        .post('/auth/local')
+        .set('X-XSRF-TOKEN', token)
+        .send({ email: 'admin@seerr.dev', password: 'test1234' });
+      assert.equal(login.status, 200);
+      const created = await agent
+        .post('/issue')
+        .set('X-XSRF-TOKEN', token)
+        .send({
+          mediaId: media.id,
+          issueType: IssueType.SUBTITLES,
+          message: 'Subtitle issue reported from Mosaic.',
+          idempotentSubtitle: true,
+        });
+      assert.equal(created.status, 201);
+      assert.deepEqual(created.body, { status: 'created' });
+    } finally {
+      getSettings().main.localLogin = priorLocalLogin;
+    }
+  });
+
+  it('creates one opt-in subtitle issue under the current session and conceals a duplicate', async () => {
+    const media = await seedMedia();
+    const reporterUser = await getRepository(User).findOneOrFail({
+      where: { email: 'demo@seerr.dev' },
+    });
+    reporterUser.permissions = Permission.CREATE_ISSUES;
+    await getRepository(User).save(reporterUser);
+    const admin = await loginAs('admin@seerr.dev', 'test1234');
+    const reporter = await loginAs('demo@seerr.dev', 'test1234');
+    const body = {
+      mediaId: media.id,
+      issueType: IssueType.SUBTITLES,
+      problemSeason: 0,
+      problemEpisode: 0,
+      message: 'Subtitle issue reported from Mosaic.',
+      idempotentSubtitle: true,
+    };
+    const first = await admin.post('/issue').send(body);
+    assert.equal(first.status, 201);
+    assert.deepEqual(first.body, { status: 'created' });
+    const again = await reporter.post('/issue').send(body);
+    assert.equal(again.status, 200);
+    assert.deepEqual(again.body, { status: 'already-reported' });
+    const issues = await getRepository(Issue).find();
+    assert.equal(issues.length, 1);
+    assert.equal(issues[0].createdBy.email, 'admin@seerr.dev');
+    assert.equal(issues[0].comments.length, 1);
+    assert.equal(issues[0].comments[0].user.email, 'admin@seerr.dev');
+    assert.equal(sendIssueNotificationMock.callCount(), 1);
+  });
+
+  it('requires CREATE_ISSUES or MANAGE_ISSUES for the native mode', async () => {
+    const media = await seedMedia();
+    const reporterUser = await getRepository(User).findOneOrFail({
+      where: { email: 'demo@seerr.dev' },
+    });
+    reporterUser.permissions = Permission.REQUEST;
+    await getRepository(User).save(reporterUser);
+    const reporter = await loginAs('demo@seerr.dev', 'test1234');
+    const body = {
+      mediaId: media.id,
+      issueType: IssueType.SUBTITLES,
+      message: 'Subtitle issue reported from Mosaic.',
+      idempotentSubtitle: true,
+    };
+    assert.equal((await reporter.post('/issue').send(body)).status, 403);
+    assert.equal(await getRepository(Issue).count(), 0);
+    reporterUser.permissions = Permission.MANAGE_ISSUES;
+    await getRepository(User).save(reporterUser);
+    const manager = await loginAs('demo@seerr.dev', 'test1234');
+    assert.equal((await manager.post('/issue').send(body)).status, 201);
+    assert.equal(await getRepository(Issue).count(), 1);
+  });
+
+  it('serializes concurrent opt-in submissions and distinguishes TV scopes', async () => {
+    const media = await getRepository(Media).save(
+      new Media({
+        mediaType: MediaType.TV,
+        tmdbId: 45678,
+        status: MediaStatus.AVAILABLE,
+      })
+    );
+    const agent = await loginAs('admin@seerr.dev', 'test1234');
+    const body = {
+      mediaId: media.id,
+      issueType: IssueType.SUBTITLES,
+      problemSeason: 0,
+      problemEpisode: 7,
+      message: 'Subtitle issue reported from Mosaic.',
+      idempotentSubtitle: true,
+    };
+    const concurrent = await Promise.all([
+      agent.post('/issue').send(body),
+      agent.post('/issue').send(body),
+    ]);
+    assert.deepEqual(concurrent.map((res) => res.status).sort(), [200, 201]);
+    assert.equal(await getRepository(Issue).count(), 1);
+    const season = await agent
+      .post('/issue')
+      .send({ ...body, problemSeason: 2, problemEpisode: 0 });
+    const episode = await agent
+      .post('/issue')
+      .send({ ...body, problemSeason: 2, problemEpisode: 7 });
+    assert.equal(season.status, 201);
+    assert.equal(episode.status, 201);
+    assert.equal(await getRepository(Issue).count(), 3);
+  });
+
+  it('allows a new report after resolution but rejects duplicates of a reopened issue', async () => {
+    const media = await seedMedia();
+    const agent = await loginAs('admin@seerr.dev', 'test1234');
+    const body = {
+      mediaId: media.id,
+      issueType: IssueType.SUBTITLES,
+      message: 'Subtitle issue reported from Mosaic.',
+      idempotentSubtitle: true,
+    };
+    assert.equal((await agent.post('/issue').send(body)).status, 201);
+    const first = await getRepository(Issue).findOneOrFail({
+      where: { media: { id: media.id } },
+    });
+    first.status = IssueStatus.RESOLVED;
+    await getRepository(Issue).save(first);
+    assert.equal((await agent.post('/issue').send(body)).status, 201);
+    first.status = IssueStatus.OPEN;
+    await getRepository(Issue).save(first);
+    assert.deepEqual((await agent.post('/issue').send(body)).body, {
+      status: 'already-reported',
+    });
+    assert.equal(await getRepository(Issue).count(), 2);
+  });
+
+  it('refuses invalid opt-in scopes and does not change ordinary duplicate behavior', async () => {
+    const media = await seedMedia();
+    const agent = await loginAs('admin@seerr.dev', 'test1234');
+    const body = {
+      mediaId: media.id,
+      issueType: IssueType.SUBTITLES,
+      message: 'Subtitle issue reported from Mosaic.',
+      idempotentSubtitle: true,
+    };
+    for (const invalid of [
+      { issueType: IssueType.VIDEO },
+      { problemSeason: 1 },
+      { problemEpisode: -1 },
+      { userId: 1 },
+      { message: ' ' },
+      { idempotentSubtitle: 'true' },
+    ]) {
+      assert.equal(
+        (await agent.post('/issue').send({ ...body, ...invalid })).status,
+        400
+      );
+    }
+    assert.equal(
+      (await agent.post('/issue').send({ ...body, idempotentSubtitle: false }))
+        .status,
+      201
+    );
+    assert.equal(
+      (await agent.post('/issue').send({ ...body, idempotentSubtitle: false }))
+        .status,
+      201
+    );
+    assert.equal(await getRepository(Issue).count(), 2);
+  });
+
   it('creates an issue on behalf of the supplied userId', async () => {
     const issueRepo = getRepository(Issue);
     const userRepo = getRepository(User);

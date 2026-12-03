@@ -96,16 +96,23 @@ availability, and completion never create or remove membership. Cross-user
 enriched views require administrator authority or the purpose-built
 `WATCHLIST_VIEW` permission; `MANAGE_REQUESTS` alone is insufficient.
 
-### Subtitle issue reporting — backend and disabled Web candidate pending review
+### Subtitle issue reporting
 
-The token-only backend candidate and its security/deployment boundaries are in
-[Subtitle issue reporting](SUBTITLE_REPORTING.md). It reuses existing Issues and
-linked Jellyfin users without provisioning accounts or making media requests.
-The Jellyfin Web candidate uses direct HTTPS, not the previously proposed proxy.
-Its trusted Seerr origin is empty and reporting remains disabled until explicitly
-configured after review. Real Chromium acceptance uses only an isolated HTTPS
-fixture and in-memory database; the Fresh V2 harness is preserved. Mosaic is not
-implemented. No live issue creation or deployment is part of these stages.
+The existing Jellyfin Web endpoint and Injector retain their separate Jellyfin
+Bearer authentication and transport contract; see
+[Subtitle issue reporting](SUBTITLE_REPORTING.md). The native Seerr client
+extension uses the ordinary authenticated `POST /api/v1/issue` route with an
+explicit `idempotentSubtitle: true` opt-in. It shares the existing transactional
+open-issue duplicate prevention and issue notification lifecycle without a new
+entity, migration or endpoint. The existing public-settings response advertises
+`nativeSubtitleIssueIdempotency: true`; older servers omit this capability.
+The exact native contract and known reopened-issue limitation are in
+[Native subtitle issue submission](NATIVE_SUBTITLE_ISSUES.md).
+
+The Mosaic native-client candidate remains separate and unpublished pending
+physical-TV acceptance. No live subtitle issue submission or NAS deployment is
+part of this Seerr publication. Hosted validation and image publication must be
+verified independently; neither establishes runtime acceptance.
 
 ### Local harness
 
