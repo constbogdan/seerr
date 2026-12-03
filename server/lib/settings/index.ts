@@ -234,6 +234,7 @@ interface PublicSettings {
 }
 
 interface FullPublicSettings extends PublicSettings {
+  nativeSubtitleIssueIdempotency: boolean;
   applicationTitle: string;
   applicationUrl: string;
   hideAvailable: boolean;
@@ -887,6 +888,7 @@ class Settings {
   get fullPublicSettings(): FullPublicSettings {
     return {
       ...this.data.public,
+      nativeSubtitleIssueIdempotency: true,
       applicationTitle: this.data.main.applicationTitle,
       applicationUrl: this.data.main.applicationUrl,
       hideAvailable: this.data.main.hideAvailable,
