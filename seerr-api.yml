@@ -2141,10 +2141,14 @@ components:
         - plexClientIdentifier
         - freshEnabled
         - nativeSubtitleIssueIdempotency
+        - nativeSubtitleIssueStatus
       properties:
         nativeSubtitleIssueIdempotency:
           type: boolean
           description: Existing POST /issue supports opt-in atomic subtitle deduplication
+        nativeSubtitleIssueStatus:
+          type: boolean
+          description: POST /issue/subtitle-status supports privacy-safe exact and aggregate subtitle status batches (up to 50 scopes)
         initialized:
           type: boolean
           example: false
@@ -11230,6 +11234,92 @@ paths:
                       status:
                         type: string
                         enum: [created]
+
+  /issue/subtitle-status:
+    post:
+      summary: Read exact and aggregate subtitle issue status for up to 50 scopes
+      description: |
+        Requires an authenticated Seerr user with CREATE_ISSUES or MANAGE_ISSUES.
+        This read-only, CSRF-protected POST returns status across all reporters,
+        but never returns issue records or reporter details. Duplicate scopes are
+        returned once in first-occurrence order. The entire batch is rejected
+        if any scope is invalid or references unknown media. No caching is used.
+        exactStatus is the only preflight signal for native subtitle reporting;
+        POST /issue with idempotentSubtitle remains the atomic authority.
+      tags:
+        - issue
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [scopes]
+              additionalProperties: false
+              properties:
+                scopes:
+                  type: array
+                  minItems: 1
+                  maxItems: 50
+                  items:
+                    type: object
+                    required: [mediaId, problemSeason, problemEpisode]
+                    additionalProperties: false
+                    properties:
+                      mediaId:
+                        type: integer
+                        minimum: 1
+                        maximum: 2147483647
+                      problemSeason:
+                        type: integer
+                        minimum: 0
+                        maximum: 2147483647
+                      problemEpisode:
+                        type: integer
+                        minimum: 0
+                        maximum: 2147483647
+      responses:
+        '200':
+          description: One privacy-safe status result per distinct requested scope
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [results]
+                properties:
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                        [
+                          mediaId,
+                          problemSeason,
+                          problemEpisode,
+                          exactStatus,
+                          aggregateStatus,
+                        ]
+                      properties:
+                        mediaId:
+                          type: integer
+                        problemSeason:
+                          type: integer
+                        problemEpisode:
+                          type: integer
+                        exactStatus:
+                          type: string
+                          enum: [none, open, resolved]
+                        aggregateStatus:
+                          type: string
+                          enum: [none, open, resolved]
+        '400':
+          description: Invalid batch or scope (including movie coordinates other than 0/0)
+        '403':
+          description: Missing session or required issue permission
+        '404':
+          description: At least one requested Seerr Media ID does not exist
+        '429':
+          description: Status-read rate limit exceeded (60 requests per minute per client IP)
 
   /issue/count:
     get:

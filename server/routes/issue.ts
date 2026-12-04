@@ -12,11 +12,36 @@ import type {
 import { createIssue } from '@server/lib/createIssue';
 import { Permission } from '@server/lib/permissions';
 import { submitSubtitleIssue } from '@server/lib/subtitleIssue';
+import {
+  getSubtitleIssueStatuses,
+  parseSubtitleIssueScopes,
+} from '@server/lib/subtitleIssueStatus';
 import logger from '@server/logger';
 import { isAuthenticated } from '@server/middleware/auth';
 import { Router } from 'express';
+import rateLimit from 'express-rate-limit';
 
 const issueRoutes = Router();
+
+// Read-only status projection; deliberately separate from the record-list route.
+// The CSRF-protected POST shape keeps a 50-scope batch out of URL query strings.
+issueRoutes.post(
+  '/subtitle-status',
+  isAuthenticated([Permission.MANAGE_ISSUES, Permission.CREATE_ISSUES], {
+    type: 'or',
+  }),
+  rateLimit({ windowMs: 60 * 1000, limit: 60 }),
+  async (req, res, next) => {
+    try {
+      const scopes = parseSubtitleIssueScopes(req.body);
+      return res
+        .status(200)
+        .json({ results: await getSubtitleIssueStatuses(scopes) });
+    } catch (error) {
+      return next(error);
+    }
+  }
+);
 
 issueRoutes.get<Record<string, string>, IssueResultsResponse>(
   '/',
