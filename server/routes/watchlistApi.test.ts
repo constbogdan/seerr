@@ -281,6 +281,9 @@ describe('Opt-in Watchlist page artwork', () => {
       const response = await list(query);
       assert.equal(response.status, 200);
       assert.equal('artwork' in response.body.results[0], false);
+      assert.equal('overview' in response.body.results[0], false);
+      assert.equal('voteAverage' in response.body.results[0], false);
+      assert.equal('voteCount' in response.body.results[0], false);
     }
     assert.equal(transportCalls.length, 0);
     assert.equal(
@@ -300,6 +303,9 @@ describe('Opt-in Watchlist page artwork', () => {
         watchState: 'private',
         release_date: '1999-03-31',
         first_air_date: '2020-01-01',
+        overview: 'Movie synopsis',
+        vote_average: 8.25,
+        vote_count: 90,
       })
     );
     fixtures.set(
@@ -308,11 +314,27 @@ describe('Opt-in Watchlist page artwork', () => {
         poster_path: '/tv.jpg',
         first_air_date: '2024-02-29',
         release_date: '2000-01-01',
+        overview: 'Series synopsis',
+        vote_average: 7.5,
+        vote_count: 20,
       })
     );
     const baseline = await list();
     const response = await list('&includeArtwork=true');
     assert.equal(response.status, 200);
+    assert.deepEqual(
+      response.body.results.map(
+        (item: {
+          overview: string;
+          voteAverage: number;
+          voteCount: number;
+        }) => [item.overview, item.voteAverage, item.voteCount]
+      ),
+      [
+        ['Movie synopsis', 8.25, 90],
+        ['Series synopsis', 7.5, 20],
+      ]
+    );
     assert.deepEqual(
       response.body.results.map((item: { artwork: unknown }) => item.artwork),
       [
@@ -331,8 +353,19 @@ describe('Opt-in Watchlist page artwork', () => {
     const withoutArtwork = {
       ...response.body,
       results: response.body.results.map(
-        ({ artwork: ignored, ...item }: { artwork: unknown }) => {
-          void ignored;
+        ({
+          artwork: ignored,
+          overview: ignoredOverview,
+          voteAverage: ignoredAverage,
+          voteCount: ignoredCount,
+          ...item
+        }: {
+          artwork: unknown;
+          overview: unknown;
+          voteAverage: unknown;
+          voteCount: unknown;
+        }) => {
+          void [ignored, ignoredOverview, ignoredAverage, ignoredCount];
           return item;
         }
       ),
@@ -499,6 +532,106 @@ const artworkPage = (count: number): WatchlistResponse => ({
 });
 
 describe('Artwork resource and projection boundaries', () => {
+  it('uses the same 20 metadata requests on a cold page and zero on a cached repeat', async () => {
+    mock.restoreAll();
+    const client = new TheMovieDb();
+    const transport = client as unknown as {
+      axios: { get: (url: string) => Promise<unknown> };
+    };
+    const http = mock.method(transport.axios, 'get', async (url: string) => ({
+      data: fixture(Number(url.split('/').at(-1)), {
+        overview: 'A controlled synopsis',
+        vote_average: 7.5,
+        vote_count: 10,
+      }),
+    }));
+    const start = performance.now();
+    const cold = await enrichWatchlistArtwork(artworkPage(20), client);
+    const coldMs = performance.now() - start;
+    const coldRequests = http.mock.callCount();
+    const warmStart = performance.now();
+    const warm = await enrichWatchlistArtwork(artworkPage(20), client);
+    const warmMs = performance.now() - warmStart;
+    assert.equal(coldRequests, 20);
+    assert.equal(http.mock.callCount(), 20);
+    assert.equal(
+      cold.results.filter((item) => item.artwork === null).length,
+      0
+    );
+    assert.equal(
+      warm.results.filter((item) => item.artwork === null).length,
+      0
+    );
+    assert.deepEqual(cold.results, warm.results);
+    const previousShape = {
+      ...cold,
+      results: cold.results.map((item) => {
+        const row = { ...item };
+        delete row.overview;
+        delete row.voteAverage;
+        delete row.voteCount;
+        delete row.genreIds;
+        return row;
+      }),
+    };
+    assert.ok(Number.isFinite(coldMs) && Number.isFinite(warmMs));
+    const coldBytes = Buffer.byteLength(JSON.stringify(cold));
+    assert.ok(coldBytes > Buffer.byteLength(JSON.stringify(previousShape)));
+    assert.equal(Buffer.byteLength(JSON.stringify(warm)), coldBytes);
+  });
+
+  it('projects movie and TV summaries from the same existing typed requests', async () => {
+    const page = artworkPage(2);
+    page.results[0].tmdbId = 42;
+    page.results[0].genreIds = [35];
+    page.results[1].tmdbId = 42;
+    page.results[1].mediaType = 'tv';
+    page.results[1].genreIds = null;
+    const calls: string[] = [];
+    const result = await enrichWatchlistArtwork(page, {
+      getWatchlistArtwork: async (type, id) => {
+        calls.push(`${type}:${id}`);
+        return fixture(id, {
+          overview: `${type} synopsis`,
+          vote_average: type === 'movie' ? 8.5 : 6.25,
+          vote_count: type === 'movie' ? 100 : 12,
+          genres: [{ id: type === 'movie' ? 18 : 10765 }],
+        }) as never;
+      },
+    });
+    assert.deepEqual(calls.sort(), ['movie:42', 'tv:42']);
+    assert.equal(result.results[0].overview, 'movie synopsis');
+    assert.equal(result.results[1].overview, 'tv synopsis');
+    assert.deepEqual(result.results[0].genreIds, [35]);
+    assert.deepEqual(result.results[1].genreIds, [10765]);
+    assert.equal(result.results[0].voteAverage, 8.5);
+    assert.equal(result.results[1].voteCount, 12);
+    assert.equal(page.results[1].genreIds, null);
+    assert.equal(result.totalResults, page.totalResults);
+  });
+
+  it('keeps invalid or partial summary metadata optional without changing membership', async () => {
+    const page = artworkPage(2);
+    const result = await enrichWatchlistArtwork(page, {
+      getWatchlistArtwork: async (_type, id) =>
+        id === 1
+          ? (fixture(id, {
+              overview: ' ',
+              vote_average: Number.NaN,
+              vote_count: -1,
+              genres: [{ id: 0 }],
+            }) as never)
+          : Promise.reject(new Error('provider unavailable')),
+    });
+    assert.equal(result.results.length, 2);
+    assert.equal(result.results[0].overview, null);
+    assert.equal(result.results[0].voteAverage, null);
+    assert.equal(result.results[0].voteCount, null);
+    assert.equal(result.results[0].genreIds, null);
+    assert.equal(result.results[1].artwork, null);
+    assert.equal(result.results[1].title, page.results[1].title);
+  });
+
   it('keeps images and rows when dates are missing or invalid without additional lookups', async () => {
     const invalidDates = [
       undefined,

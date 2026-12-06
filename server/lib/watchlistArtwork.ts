@@ -26,6 +26,30 @@ const releaseDate = (value: unknown): string | null => {
     : null;
 };
 
+const overview = (value: unknown): string | null =>
+  typeof value === 'string' && value.trim() ? value : null;
+const voteAverage = (value: unknown): number | null =>
+  typeof value === 'number' &&
+  Number.isFinite(value) &&
+  value >= 0 &&
+  value <= 10
+    ? value
+    : null;
+const voteCount = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : null;
+const genreIds = (value: unknown): number[] | null =>
+  Array.isArray(value) &&
+  value.every(
+    (genre) =>
+      typeof genre?.id === 'number' &&
+      Number.isSafeInteger(genre.id) &&
+      genre.id > 0
+  )
+    ? value.map((genre) => genre.id)
+    : null;
+
 export const enrichWatchlistArtwork = async (
   page: WatchlistResponse,
   tmdb: Pick<TheMovieDb, 'getWatchlistArtwork'> = new TheMovieDb(),
@@ -34,7 +58,13 @@ export const enrichWatchlistArtwork = async (
   const pending = [
     ...new Map(page.results.map((item) => [key(item), item])).values(),
   ];
-  const artwork = new Map<string, WatchlistItem['artwork']>();
+  const summaries = new Map<
+    string,
+    Pick<
+      WatchlistItem,
+      'artwork' | 'overview' | 'voteAverage' | 'voteCount' | 'genreIds'
+    >
+  >();
   const controller = new AbortController();
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<void>((resolve) => {
@@ -54,12 +84,18 @@ export const enrichWatchlistArtwork = async (
           controller.signal
         );
         if (!controller.signal.aborted && metadata?.id === item.tmdbId) {
-          artwork.set(key(item), {
-            posterPath: imagePath(metadata.poster_path),
-            backdropPath: imagePath(metadata.backdrop_path),
-            ...(item.mediaType === 'movie'
-              ? { releaseDate: releaseDate(metadata.release_date) }
-              : { firstAirDate: releaseDate(metadata.first_air_date) }),
+          summaries.set(key(item), {
+            artwork: {
+              posterPath: imagePath(metadata.poster_path),
+              backdropPath: imagePath(metadata.backdrop_path),
+              ...(item.mediaType === 'movie'
+                ? { releaseDate: releaseDate(metadata.release_date) }
+                : { firstAirDate: releaseDate(metadata.first_air_date) }),
+            },
+            overview: overview(metadata.overview),
+            voteAverage: voteAverage(metadata.vote_average),
+            voteCount: voteCount(metadata.vote_count),
+            genreIds: item.genreIds ?? genreIds(metadata.genres),
           });
         }
       } catch {
@@ -85,7 +121,8 @@ export const enrichWatchlistArtwork = async (
     ...page,
     results: page.results.map((item) => ({
       ...item,
-      artwork: artwork.get(key(item)) ?? null,
+      ...(summaries.get(key(item)) ?? {}),
+      artwork: summaries.get(key(item))?.artwork ?? null,
     })),
   };
 };

@@ -35,6 +35,12 @@ Existing local list reads optionally accept `includeArtwork=true`. Omitted or
 false leaves their response shape and provider work unchanged. When requested,
 each saved row gains `artwork: { posterPath, backdropPath }`, using public TMDB
 image paths (not full URLs), or `artwork: null` if lookup fails or times out.
+The same TMDB details response also supplies optional `overview`, `voteAverage`,
+and `voteCount` on the row; `genreIds` retains the stored Watchlist value when
+present and otherwise uses the response's validated genre IDs without writing
+back to the stored row. Missing or invalid summary fields are null/omitted, not
+a reason to remove a saved title. Existing clients may ignore these additive
+fields, and older servers may omit them.
 Missing individual images are null. Title, original added date, owner, ordering,
 filtered totals and pagination are preserved. Only the selected page is enriched,
 with typed-title deduplication, at most three concurrent lookups, a three-second

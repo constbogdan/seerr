@@ -13,6 +13,9 @@ export interface WatchlistItem {
   mediaType: 'movie' | 'tv';
   title: string;
   genreIds?: number[] | null;
+  overview?: string | null;
+  voteAverage?: number | null;
+  voteCount?: number | null;
   media?: Media | null;
   createdAt?: Date;
   updatedAt?: Date;

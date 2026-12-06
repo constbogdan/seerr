@@ -1234,6 +1234,9 @@ components:
           type: array
           nullable: true
           items: { type: integer }
+        overview: { type: string, nullable: true }
+        voteAverage: { type: number, nullable: true, minimum: 0, maximum: 10 }
+        voteCount: { type: integer, nullable: true, minimum: 0 }
         media:
           oneOf:
             - $ref: '#/components/schemas/MediaInfo'
