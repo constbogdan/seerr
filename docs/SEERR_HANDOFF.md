@@ -96,6 +96,17 @@ availability, and completion never create or remove membership. Cross-user
 enriched views require administrator authority or the purpose-built
 `WATCHLIST_VIEW` permission; `MANAGE_REQUESTS` alone is insufficient.
 
+Phase 4 Watchlist media-summary publication is authorized from the isolated
+`feat/watchlist-media-summary-phase4` worktree. Only the existing
+`includeArtwork=true` page enrichment projects optional overview, TMDb votes
+and validated genre fallback from its existing details request. Stored genre
+metadata is not written, and owner/paging/deadline/cache/three-worker limits
+are unchanged. Mosaic Phase 4 physical-TV presentation and interaction passed
+25/25 operator checks (Discover Movies and Shows 8/8, Watchlist V2 header 8/8,
+interaction regression 9/9). Enhanced Seerr integration remains untested until
+the published backend is deployed; publication does not authorize NAS deployment
+or Mosaic publication.
+
 ### Subtitle issue reporting
 
 The existing Jellyfin Web endpoint and Injector retain their separate Jellyfin

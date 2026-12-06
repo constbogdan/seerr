@@ -414,7 +414,16 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
     tmdbId: number,
     signal: AbortSignal
   ): Promise<
-    Pick<TmdbMovieDetails, 'id' | 'poster_path' | 'backdrop_path'> &
+    Pick<
+      TmdbMovieDetails,
+      | 'id'
+      | 'poster_path'
+      | 'backdrop_path'
+      | 'overview'
+      | 'genres'
+      | 'vote_average'
+      | 'vote_count'
+    > &
       Partial<Pick<TmdbMovieDetails, 'release_date'>> &
       Partial<Pick<TmdbTvDetails, 'first_air_date'>>
   > =>
