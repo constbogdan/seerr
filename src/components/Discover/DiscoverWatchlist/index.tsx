@@ -2,6 +2,7 @@ import Header from '@app/components/Common/Header';
 import ListView from '@app/components/Common/ListView';
 import MediaTypeFilter from '@app/components/Common/MediaTypeFilter';
 import PageTitle from '@app/components/Common/PageTitle';
+import { GenreSelector } from '@app/components/Selector';
 import useDiscover, {
   DEFAULT_DISCOVER_PAGE_COUNT,
 } from '@app/hooks/useDiscover';
@@ -38,6 +39,7 @@ import {
 import {
   defaultWatchlistPreferences,
   getWatchlistPreferenceKey,
+  isVerifiedLocalWatchlistSource,
   readWatchlistPreferences,
   resolveEligibleWatchlistOwner,
   resolveWatchlistPreferences,
@@ -57,6 +59,7 @@ const messages = defineMessages('components.Discover.DiscoverWatchlist', {
   movies: 'Movies',
   series: 'Series',
   animation: 'Animation',
+  documentary: 'Documentary',
   addedNewest: 'Date Added: Newest',
   addedOldest: 'Date Added: Oldest',
   titleAscending: 'Title: A–Z',
@@ -74,6 +77,7 @@ const messages = defineMessages('components.Discover.DiscoverWatchlist', {
   libraryStatusFilter: 'Library Status',
   libraryStatusUnavailable:
     'Library Status filtering is unavailable for Plex Watchlists.',
+  genres: 'Genres',
   absent: 'Absent',
   active: 'Active',
   archived: 'Archived',
@@ -105,6 +109,11 @@ const DiscoverWatchlist = () => {
     count: number;
   } | null>(null);
   const owner = preferences?.owner ?? defaultWatchlistPreferences.owner;
+  const [verifiedSource, setVerifiedSource] = useState<{
+    endpoint: string;
+    owner: string;
+    source: 'local' | 'plex';
+  } | null>(null);
   const { data: eligibleUsers, error: eligibleUsersError } =
     useSWR<UserResultsResponse>(
       dedicatedPage && canViewOthers
@@ -141,6 +150,11 @@ const DiscoverWatchlist = () => {
             : 'discover'
       }/watchlist`
     : null;
+  const localSourceVerified = isVerifiedLocalWatchlistSource(
+    verifiedSource,
+    watchlistEndpoint,
+    owner
+  );
   const discoverOptions = useMemo(
     () =>
       dedicatedPage && preferences
@@ -149,10 +163,12 @@ const DiscoverWatchlist = () => {
             sort: preferences.sort,
             watched: preferences.watched,
             libraryStatus: preferences.libraryStatus,
+            ...(localSourceVerified &&
+              preferences.genre && { genre: preferences.genre }),
             ...(canViewOthers && { owner }),
           }
         : undefined,
-    [canViewOthers, dedicatedPage, owner, preferences]
+    [canViewOthers, dedicatedPage, localSourceVerified, owner, preferences]
   );
   const queryIdentity = useMemo(
     () =>
@@ -193,6 +209,7 @@ const DiscoverWatchlist = () => {
       sort?: WatchlistSort;
       watched?: WatchlistWatchedFilter;
       libraryStatus?: WatchlistLibraryStatusFilter;
+      genre?: string;
       owner?: string;
     }
   >(watchlistEndpoint, discoverOptions, {
@@ -202,6 +219,27 @@ const DiscoverWatchlist = () => {
     initialSize: initialPageCount,
   });
   const restoredQueryIdentityRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (
+      watchlistEndpoint &&
+      firstResultData &&
+      !isLoadingInitialData &&
+      !discoverOptions?.genre
+    ) {
+      setVerifiedSource({
+        endpoint: watchlistEndpoint,
+        owner,
+        source: firstResultData.source,
+      });
+    }
+  }, [
+    watchlistEndpoint,
+    owner,
+    firstResultData,
+    isLoadingInitialData,
+    discoverOptions?.genre,
+  ]);
 
   useEffect(() => {
     if (!queryIdentity || restoredQueryIdentityRef.current === queryIdentity) {
@@ -273,6 +311,8 @@ const DiscoverWatchlist = () => {
         typeof router.query.libraryStatus === 'string'
           ? router.query.libraryStatus
           : undefined,
+      queryGenre:
+        typeof router.query.genre === 'string' ? router.query.genre : undefined,
       stored,
     });
     const eligibleOwner = canViewOthers
@@ -302,6 +342,7 @@ const DiscoverWatchlist = () => {
     router.query.sort,
     router.query.watched,
     router.query.libraryStatus,
+    router.query.genre,
   ]);
 
   const updatePreference = useCallback(
@@ -312,10 +353,16 @@ const DiscoverWatchlist = () => {
         sort: WatchlistSort;
         watched: WatchlistWatchedFilter;
         libraryStatus: WatchlistLibraryStatusFilter;
+        genre?: string;
       }>
     ) => {
       if (!preferences) return;
-      const updated = { ...preferences, ...next };
+      const updated = {
+        ...preferences,
+        ...next,
+        ...(next.owner !== undefined &&
+          next.owner !== preferences.owner && { genre: undefined }),
+      };
       setPageCount(DEFAULT_DISCOVER_PAGE_COUNT);
       setFilteredTotal(null);
       setPreferences(updated);
@@ -334,6 +381,7 @@ const DiscoverWatchlist = () => {
             sort: updated.sort,
             watched: updated.watched,
             libraryStatus: updated.libraryStatus,
+            ...(updated.genre && { genre: updated.genre }),
             ...(canViewOthers && { owner: updated.owner }),
           })
         );
@@ -348,6 +396,7 @@ const DiscoverWatchlist = () => {
           updated.libraryStatus === 'absent'
             ? undefined
             : updated.libraryStatus,
+        genre: updated.genre,
         page: undefined,
       });
     },
@@ -360,6 +409,23 @@ const DiscoverWatchlist = () => {
       watchlistEndpoint,
     ]
   );
+
+  useEffect(() => {
+    if (
+      verifiedSource?.source === 'plex' &&
+      preferences?.genre &&
+      verifiedSource.endpoint === watchlistEndpoint &&
+      verifiedSource.owner === owner
+    ) {
+      updatePreference({ genre: undefined });
+    }
+  }, [
+    verifiedSource,
+    preferences?.genre,
+    watchlistEndpoint,
+    owner,
+    updatePreference,
+  ]);
 
   useEffect(() => {
     if (
@@ -475,6 +541,10 @@ const DiscoverWatchlist = () => {
                     value: 'animation',
                     label: intl.formatMessage(messages.animation),
                   },
+                  {
+                    value: 'documentary',
+                    label: intl.formatMessage(messages.documentary),
+                  },
                 ]}
                 onChange={(value) =>
                   updatePreference({
@@ -552,6 +622,32 @@ const DiscoverWatchlist = () => {
                       {intl.formatMessage(messages.archived)}
                     </option>
                   </select>
+                </div>
+              )}
+              {firstResultData.source === 'local' && (
+                <div
+                  className="w-56 max-w-full"
+                  aria-label={intl.formatMessage(messages.genres)}
+                >
+                  <GenreSelector
+                    type={
+                      preferences?.category === 'movies'
+                        ? 'movie'
+                        : preferences?.category === 'series'
+                          ? 'tv'
+                          : 'combined'
+                    }
+                    defaultValue={preferences?.genre}
+                    isMulti
+                    cacheGenres
+                    onChange={(value) =>
+                      updatePreference({
+                        genre:
+                          value?.map((genre) => genre.value).join(',') ||
+                          undefined,
+                      })
+                    }
+                  />
                 </div>
               )}
               <div className="flex">
