@@ -22,6 +22,12 @@ import type { SelectQueryBuilder } from 'typeorm';
 
 export const WATCHLIST_PAGE_SIZE = 20;
 export const WATCHLIST_ANIMATION_GENRE_ID = 16;
+export const WATCHLIST_DOCUMENTARY_GENRE_ID = 99;
+const MAX_WATCHLIST_GENRES = 32;
+
+export class InvalidWatchlistFilterError extends Error {
+  readonly status = 400;
+}
 
 export interface WatchlistIdentity {
   mediaType: MediaType;
@@ -77,6 +83,8 @@ export interface WatchlistQuery {
   watched?: WatchlistWatchedFilter;
   libraryStatus?: WatchlistLibraryStatusFilter;
   includeArtwork?: boolean;
+  mediaType?: MediaType;
+  genreIds?: number[];
 }
 
 export const parseWatchlistQuery = (query: {
@@ -86,7 +94,34 @@ export const parseWatchlistQuery = (query: {
   watched?: unknown;
   libraryStatus?: unknown;
   includeArtwork?: unknown;
+  mediaType?: unknown;
+  genre?: unknown;
 }): WatchlistQuery => {
+  if (
+    query.mediaType !== undefined &&
+    query.mediaType !== MediaType.MOVIE &&
+    query.mediaType !== MediaType.TV
+  ) {
+    throw new InvalidWatchlistFilterError('Invalid Watchlist media type.');
+  }
+  let genreIds: number[] | undefined;
+  if (query.genre !== undefined) {
+    if (
+      typeof query.genre !== 'string' ||
+      !/^[1-9]\d*(,[1-9]\d*)*$/.test(query.genre)
+    ) {
+      throw new InvalidWatchlistFilterError('Invalid Watchlist genres.');
+    }
+    const parts = query.genre.split(',');
+    if (parts.length > MAX_WATCHLIST_GENRES) {
+      throw new InvalidWatchlistFilterError('Too many Watchlist genres.');
+    }
+    const ids = parts.map(Number);
+    if (ids.some((id) => !Number.isSafeInteger(id) || id < 1)) {
+      throw new InvalidWatchlistFilterError('Invalid Watchlist genres.');
+    }
+    genreIds = [...new Set(ids)].sort((a, b) => a - b);
+  }
   const parsedPage = Number(query.page ?? 1);
   const page =
     Number.isSafeInteger(parsedPage) && parsedPage > 0 ? parsedPage : 1;
@@ -115,6 +150,10 @@ export const parseWatchlistQuery = (query: {
     sort,
     watched,
     libraryStatus,
+    ...(query.mediaType !== undefined && {
+      mediaType: query.mediaType as MediaType,
+    }),
+    ...(genreIds !== undefined && { genreIds }),
     ...((query.includeArtwork === true || query.includeArtwork === 'true') && {
       includeArtwork: true,
     }),
@@ -128,20 +167,22 @@ export const hasUsablePlexWatchlistIdentity = (
   user: Pick<User, 'plexToken'>
 ): boolean => Boolean(user.plexToken?.trim());
 
-const addAnimationPredicate = (
+const addGenrePredicate = (
   queryBuilder: SelectQueryBuilder<Watchlist>,
+  genreId: number,
+  parameterName: string,
   negate = false
 ) => {
-  const predicate = `(watchlist.genreIds = :onlyAnimation
-    OR watchlist.genreIds LIKE :animationFirst
-    OR watchlist.genreIds LIKE :animationMiddle
-    OR watchlist.genreIds LIKE :animationLast)`;
+  const predicate = `(watchlist.genreIds = :${parameterName}Only
+    OR watchlist.genreIds LIKE :${parameterName}First
+    OR watchlist.genreIds LIKE :${parameterName}Middle
+    OR watchlist.genreIds LIKE :${parameterName}Last)`;
 
   queryBuilder.andWhere(negate ? `NOT ${predicate}` : predicate, {
-    onlyAnimation: `[${WATCHLIST_ANIMATION_GENRE_ID}]`,
-    animationFirst: `[${WATCHLIST_ANIMATION_GENRE_ID},%`,
-    animationMiddle: `%,${WATCHLIST_ANIMATION_GENRE_ID},%`,
-    animationLast: `%,${WATCHLIST_ANIMATION_GENRE_ID}]`,
+    [`${parameterName}Only`]: `[${genreId}]`,
+    [`${parameterName}First`]: `[${genreId},%`,
+    [`${parameterName}Middle`]: `%,${genreId},%`,
+    [`${parameterName}Last`]: `%,${genreId}]`,
   });
 };
 
@@ -193,15 +234,41 @@ export const getLocalWatchlist = async ({
   }
 
   if (query.category === 'animation') {
-    addAnimationPredicate(queryBuilder);
+    addGenrePredicate(queryBuilder, WATCHLIST_ANIMATION_GENRE_ID, 'animation');
+  } else if (query.category === 'documentary') {
+    addGenrePredicate(
+      queryBuilder,
+      WATCHLIST_DOCUMENTARY_GENRE_ID,
+      'documentary'
+    );
   } else if (query.category === 'movies' || query.category === 'series') {
     queryBuilder
       .andWhere('watchlist.mediaType = :mediaType', {
         mediaType: query.category === 'movies' ? MediaType.MOVIE : MediaType.TV,
       })
       .andWhere('watchlist.genreIds IS NOT NULL');
-    addAnimationPredicate(queryBuilder, true);
+    addGenrePredicate(
+      queryBuilder,
+      WATCHLIST_ANIMATION_GENRE_ID,
+      'animation',
+      true
+    );
+    addGenrePredicate(
+      queryBuilder,
+      WATCHLIST_DOCUMENTARY_GENRE_ID,
+      'documentary',
+      true
+    );
   }
+
+  if (query.mediaType) {
+    queryBuilder.andWhere('watchlist.mediaType = :watchlistFilterMediaType', {
+      watchlistFilterMediaType: query.mediaType,
+    });
+  }
+  query.genreIds?.forEach((genreId, index) => {
+    addGenrePredicate(queryBuilder, genreId, `selectedGenre${index}`);
+  });
 
   if (query.sort === 'added_desc' || query.sort === 'added_asc') {
     queryBuilder
@@ -327,6 +394,11 @@ export const getWatchlistForUser = async ({
 }): Promise<WatchlistResponse> => {
   const plexToken = user.plexToken?.trim();
   if (hasUsablePlexWatchlistIdentity(user) && plexToken) {
+    if (query.mediaType || query.genreIds?.length) {
+      throw new InvalidWatchlistFilterError(
+        'Genre and media-type filters are unavailable for Plex Watchlists.'
+      );
+    }
     return getPlexWatchlist({
       plexToken,
       page: query.page,

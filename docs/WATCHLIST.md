@@ -52,10 +52,30 @@ playback or request data. Plex reads ignore this option and remain unchanged.
 To list **all** personal saved titles, clients must explicitly use
 `owner=me&category=all&sort=added_desc&watched=all&libraryStatus=any` on
 `GET /api/v1/discover/watchlist`; existing defaults still hide watched titles
-and titles with physical library history. Categories stay exclusive: Movies and
-Shows exclude TMDB genre 16; Animation includes Movie and TV genre-16 entries;
-All also includes unclassified entries. Artwork is not Jellyfin ownership,
+and titles with physical library history. Movies and Shows exclude stored TMDb
+genres 16 and 99 for every client using the category filter. The `documentary`
+category includes Movie and TV entries with stored genre 99, while `animation` includes
+both media types with stored genre 16; a title with both genres appears in both
+specialized categories. `all` includes unclassified entries. Null genre data
+remains excluded from general/specialized categories, while an empty stored
+genre list remains eligible for its general media-type category. Classification
+precedes pagination and uses stored genres, not response-only
+artwork enrichment. Artwork is not Jellyfin ownership,
 request status or playback readiness. Add/remove operations remain personal.
+
+Both existing Watchlist GET routes accept optional local-only
+`mediaType=movie|tv` and `genre=<id>[,<id>...]` parameters. `mediaType` is an
+independent constraint, including within Animation and Documentary. Genre IDs
+are positive safe TMDb integers, with at most 32 comma-separated selections;
+duplicate IDs are normalized. All selected genres must match (**AND**), as in
+TMDb Discover's comma convention. The filters narrow the category, owner,
+watched and physical-library predicates before totals and pagination. Exact
+stored-genre token matching means genre 16 does not match 116. Omission retains
+the previous unrestricted behavior. Malformed or repeated parameters return
+400 rather than silently broadening results. Plex-backed user Watchlists reject
+these two optional filters with 400 because their remote pages cannot apply
+them; existing Plex reads without these filters are unchanged. No genre facets,
+counts, extra metadata requests or new persistence are involved.
 
 ## Completion projection
 

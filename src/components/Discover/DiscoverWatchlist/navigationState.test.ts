@@ -41,6 +41,17 @@ describe('Watchlist navigation state', () => {
     assert.notEqual(first, differentFilter);
     assert.notEqual(
       first,
+      getWatchlistQueryIdentity('/api/v1/discover/watchlist', {
+        owner: 'me',
+        category: 'movies',
+        watched: 'watched',
+        libraryStatus: 'active',
+        sort: 'title_asc',
+        genre: '16,35',
+      })
+    );
+    assert.notEqual(
+      first,
       getWatchlistQueryIdentity('/api/v1/user/7/watchlist', {
         owner: 'me',
         category: 'movies',

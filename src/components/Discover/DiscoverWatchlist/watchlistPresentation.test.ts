@@ -12,12 +12,59 @@ import {
   WATCHLIST_PREFERENCE_KEY,
   defaultWatchlistPreferences,
   getWatchlistPreferenceKey,
+  isVerifiedLocalWatchlistSource,
+  normalizeWatchlistGenre,
   readWatchlistPreferences,
   resolveEligibleWatchlistOwner,
   resolveWatchlistPreferences,
 } from './preferences';
 
 describe('Watchlist presentation preferences', () => {
+  it('normalizes exact genre IDs and rejects invalid stored or URL filters', () => {
+    assert.equal(normalizeWatchlistGenre('35,16,35'), '16,35');
+    assert.equal(normalizeWatchlistGenre('0,35'), undefined);
+    assert.equal(normalizeWatchlistGenre('35,foo'), undefined);
+    assert.equal(normalizeWatchlistGenre('9007199254740992'), undefined);
+    assert.equal(
+      readWatchlistPreferences(JSON.stringify({ genre: '35,16,35' })).genre,
+      '16,35'
+    );
+    assert.equal(
+      resolveWatchlistPreferences({
+        stored: defaultWatchlistPreferences,
+        queryGenre: '35,16',
+      }).genre,
+      '16,35'
+    );
+  });
+
+  it('only activates genre queries after the matching local source is verified', () => {
+    const local = {
+      endpoint: '/api/v1/discover/watchlist',
+      owner: 'me',
+      source: 'local' as const,
+    };
+    assert.equal(
+      isVerifiedLocalWatchlistSource(null, local.endpoint, 'me'),
+      false
+    );
+    assert.equal(
+      isVerifiedLocalWatchlistSource(local, local.endpoint, 'me'),
+      true
+    );
+    assert.equal(
+      isVerifiedLocalWatchlistSource(local, local.endpoint, 'all'),
+      false
+    );
+    assert.equal(
+      isVerifiedLocalWatchlistSource(
+        { ...local, source: 'plex' },
+        local.endpoint,
+        'me'
+      ),
+      false
+    );
+  });
   it('uses a versioned key and safe defaults for stale or invalid storage', () => {
     assert.equal(WATCHLIST_PREFERENCE_KEY, 'watchlist-presentation-v1');
     assert.equal(
@@ -38,6 +85,11 @@ describe('Watchlist presentation preferences', () => {
         JSON.stringify({ category: 'anime', sort: 'release_date' })
       ),
       defaultWatchlistPreferences
+    );
+    assert.equal(
+      readWatchlistPreferences(JSON.stringify({ category: 'documentary' }))
+        .category,
+      'documentary'
     );
   });
 
@@ -85,6 +137,13 @@ describe('Watchlist presentation preferences', () => {
         watched: 'all',
         libraryStatus: 'archived',
       }
+    );
+    assert.equal(
+      resolveWatchlistPreferences({
+        queryCategory: 'documentary',
+        stored: defaultWatchlistPreferences,
+      }).category,
+      'documentary'
     );
   });
 
@@ -183,6 +242,10 @@ describe('Watchlist page and navigation integration', () => {
     assert.match(page, /getWatchlistPreferenceKey\(currentUser\.id\)/);
     assert.match(page, /MediaTypeFilter/);
     assert.match(page, /value: 'animation'/);
+    assert.match(page, /value: 'documentary'/);
+    assert.ok(
+      page.indexOf("value: 'animation'") < page.indexOf("value: 'documentary'")
+    );
     assert.match(page, /value="added_desc"/);
     assert.match(page, /value="added_asc"/);
     assert.match(page, /value="title_asc"/);

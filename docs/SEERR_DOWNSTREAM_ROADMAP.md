@@ -83,6 +83,10 @@ downstream home.
 - [x] Preserve durable Watchlist intent occurrences and legacy SATISFIED history.
       Current completion enriches explicit membership; it does not automatically
       satisfy or remove Movie/Series intent.
+- [ ] Complete the approved consolidated Phase 5A/5B/5C Watchlist filtering
+      publication and verify the hosted release. It reuses the existing
+      local query, exact stored-genre predicates, native Web selector and API
+      routes; no facets, migration or new endpoint are involved.
 - [x] Add hardened administrator Movie/Series/Season removal, durable manual
       and bounded automatic schedules, activity cancellation, acquisition safety,
       and the ordinary-user Leaving Soon projection. Foundation hydration remains

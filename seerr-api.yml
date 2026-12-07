@@ -7307,11 +7307,24 @@ paths:
             default: 1
         - in: query
           name: category
-          description: Exclusive local categories. Movies and Series exclude Animation; All includes unclassified items. Ignored for Plex.
+          description: Local categories. Movies and Series exclude Animation and Documentary; both specialized categories are cross-media and may overlap. All includes unclassified items. Ignored for Plex.
           schema:
             type: string
             default: all
-            enum: [all, movies, series, animation]
+            enum: [all, movies, series, animation, documentary]
+        - in: query
+          name: mediaType
+          description: Optional independent local media-type constraint. Unsupported for Plex Watchlists.
+          schema:
+            type: string
+            enum: [movie, tv]
+        - in: query
+          name: genre
+          description: Optional comma-separated TMDb genre IDs. All selected genres must match (AND). At most 32 IDs; duplicates are normalized. Unsupported for Plex Watchlists.
+          allowReserved: true
+          schema:
+            type: string
+            pattern: '^[1-9][0-9]*(,[1-9][0-9]*){0,31}$'
         - in: query
           name: sort
           description: Local ordering, ignored for Plex.
@@ -9718,7 +9731,7 @@ paths:
             default: 1
         - in: query
           name: category
-          description: Exclusive local categories. Movies and Series exclude Animation; All includes unclassified items. Ignored for Plex Watchlists.
+          description: Local categories. Movies and Series exclude Animation and Documentary; both specialized categories are cross-media and may overlap. All includes unclassified items. Ignored for Plex Watchlists.
           schema:
             type: string
             default: all
@@ -9727,6 +9740,20 @@ paths:
               - movies
               - series
               - animation
+              - documentary
+        - in: query
+          name: mediaType
+          description: Optional independent local media-type constraint. Unsupported for Plex Watchlists.
+          schema:
+            type: string
+            enum: [movie, tv]
+        - in: query
+          name: genre
+          description: Optional comma-separated TMDb genre IDs. All selected genres must match (AND). At most 32 IDs; duplicates are normalized. Unsupported for Plex Watchlists.
+          allowReserved: true
+          schema:
+            type: string
+            pattern: '^[1-9][0-9]*(,[1-9][0-9]*){0,31}$'
         - in: query
           name: sort
           description: Local Watchlist ordering. Ignored for Plex Watchlists.

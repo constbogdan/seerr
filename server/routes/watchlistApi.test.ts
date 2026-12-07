@@ -1,9 +1,13 @@
 import PlexTvAPI from '@server/api/plextv';
 import TheMovieDb from '@server/api/themoviedb';
+import { LibraryMediaType } from '@server/constants/libraryHistory';
 import { MediaType } from '@server/constants/media';
 import dataSource, { getRepository } from '@server/datasource';
+import { CanonicalMedia } from '@server/entity/CanonicalMedia';
+import { LibraryPresence } from '@server/entity/LibraryHistory';
 import Media from '@server/entity/Media';
 import { User } from '@server/entity/User';
+import { UserMediaState } from '@server/entity/UserMediaState';
 import { Watchlist } from '@server/entity/Watchlist';
 import type { WatchlistResponse } from '@server/interfaces/api/discoverInterfaces';
 import { Permission } from '@server/lib/permissions';
@@ -137,6 +141,314 @@ const fixture = (id: number, extra: Record<string, unknown> = {}) => ({
   genres: [{ id: 18 }],
   external_ids: {},
   ...extra,
+});
+
+describe('Watchlist native genre and media-type filters', () => {
+  const saved = async (
+    mediaType: MediaType,
+    tmdbId: number,
+    genres: number[] | null,
+    owner = 1
+  ) => {
+    const row = await add(mediaType, tmdbId, owner);
+    await getRepository(Watchlist).update(row.id, { genreIds: genres });
+  };
+  const ids = (body: WatchlistResponse) =>
+    body.results.map((row) => row.tmdbId).sort((a, b) => a - b);
+
+  it('intersects every category with independent type and AND genres before totals', async () => {
+    await saved(MediaType.MOVIE, 101, [35, 10751]);
+    await saved(MediaType.MOVIE, 102, [35]);
+    await saved(MediaType.TV, 103, [35, 10751]);
+    await saved(MediaType.TV, 104, [16, 99, 35]);
+    await saved(MediaType.MOVIE, 105, [16]);
+    await saved(MediaType.TV, 106, [99]);
+    await saved(MediaType.MOVIE, 107, null);
+    await saved(MediaType.MOVIE, 108, []);
+    await saved(MediaType.MOVIE, 109, [116]);
+    await saved(MediaType.MOVIE, 110, [16, 35]);
+    await saved(MediaType.TV, 111, [35, 99]);
+    await saved(MediaType.MOVIE, 101, [35, 10751], 2);
+
+    const cases: [string, number[]][] = [
+      ['', [101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111]],
+      ['&genre=35', [101, 102, 103, 104, 110, 111]],
+      ['&genre=35,10751', [101, 103]],
+      ['&genre=10751,35,35', [101, 103]],
+      ['&category=movies&genre=35', [101, 102]],
+      ['&category=series&genre=35', [103]],
+      ['&category=animation&mediaType=tv', [104]],
+      ['&category=animation&mediaType=movie&genre=16,35', [110]],
+      ['&category=documentary&mediaType=movie', []],
+      ['&category=documentary&genre=35', [104, 111]],
+      ['&category=movies&mediaType=tv', []],
+      ['&category=all&mediaType=movie&genre=16', [105, 110]],
+      ['&category=all&genre=16', [104, 105, 110]],
+      ['&genre=116', [109]],
+    ];
+    for (const [query, expected] of cases) {
+      const response = await list(query);
+      assert.equal(
+        response.status,
+        200,
+        `${query}: ${JSON.stringify(response.body)}`
+      );
+      assert.deepEqual(ids(response.body), expected, query);
+      assert.equal(response.body.totalResults, expected.length, query);
+    }
+    assert.equal(transportCalls.length, 0);
+  });
+
+  it('keeps sorting and pagination stable under genre, type and owner scope', async () => {
+    for (let id = 1; id <= 23; id++) {
+      await saved(id % 2 ? MediaType.MOVIE : MediaType.TV, id, [35, 10751]);
+    }
+    await saved(MediaType.MOVIE, 500, [35], 1);
+    await saved(MediaType.MOVIE, 501, [35, 10751], 2);
+    for (const sort of ['added_desc', 'added_asc', 'title_asc', 'title_desc']) {
+      const first = await list(`&genre=35,10751&sort=${sort}&page=1`);
+      const second = await list(`&genre=35,10751&sort=${sort}&page=2`);
+      assert.equal(first.status, 200, sort);
+      assert.equal(second.status, 200, sort);
+      assert.equal(first.body.totalResults, 23);
+      assert.equal(second.body.totalResults, 23);
+      assert.equal(first.body.results.length, 20);
+      assert.equal(second.body.results.length, 3);
+      assert.equal(
+        new Set(
+          [...first.body.results, ...second.body.results].map(
+            (row: { tmdbId: number }) => row.tmdbId
+          )
+        ).size,
+        23
+      );
+    }
+    assert.equal(
+      (await list('&genre=35,10751&mediaType=tv')).body.totalResults,
+      11
+    );
+    assert.equal(
+      (await list('&genre=35,10751').set('x-test-user', '2')).body.totalResults,
+      1
+    );
+    assert.equal(
+      (await list('&genre=35,10751&owner=all').set('x-test-role', 'viewer'))
+        .body.totalResults,
+      24
+    );
+    assert.equal((await list('&genre=35,10751&owner=all')).status, 403);
+    const userRoute = await request(app).get(
+      '/api/v1/user/1/watchlist?watched=all&libraryStatus=any&genre=35,10751&mediaType=tv'
+    );
+    assert.equal(userRoute.status, 200);
+    assert.equal(userRoute.body.totalResults, 11);
+    assert.equal(transportCalls.length, 0);
+  });
+
+  it('rejects malformed or repeated filters on both existing routes', async () => {
+    const invalid = [
+      '&genre=',
+      '&genre=0',
+      '&genre=-1',
+      '&genre=35,,80',
+      '&genre=35|80',
+      '&genre=9007199254740992',
+      '&genre=35&genre=80',
+      `&genre=${Array.from({ length: 33 }, (_, i) => i + 1).join(',')}`,
+      '&mediaType=all',
+      '&mediaType=movie&mediaType=tv',
+    ];
+    for (const query of invalid) {
+      const discover = await list(query);
+      assert.equal(
+        discover.status,
+        400,
+        `${query}: ${JSON.stringify(discover.body)}`
+      );
+      const user = await request(app).get(
+        `/api/v1/user/1/watchlist?watched=all&libraryStatus=any${query}`
+      );
+      assert.equal(user.status, 400, `${query}: ${JSON.stringify(user.body)}`);
+    }
+  });
+
+  it('refuses unsupported new filters for Plex without calling its provider', async () => {
+    await getRepository(User).update({ id: 1 }, { plexToken: 'plex-fixture' });
+    principals = new Map(
+      (await getRepository(User).find()).map((user) => [user.id, user])
+    );
+    assert.equal((await list('&genre=35')).status, 400);
+    assert.equal((await list('&mediaType=movie')).status, 400);
+    assert.equal(
+      (await request(app).get('/api/v1/user/1/watchlist?genre=35')).status,
+      400
+    );
+    assert.equal(transportCalls.length, 0);
+  });
+});
+
+describe('Watchlist Documentary category', () => {
+  const saved = async (
+    mediaType: MediaType,
+    tmdbId: number,
+    genres: number[] | null,
+    owner = 1
+  ) => {
+    const row = await add(mediaType, tmdbId, owner);
+    await getRepository(Watchlist).update(row.id, { genreIds: genres });
+  };
+
+  it('classifies stored genres before pagination for every client', async () => {
+    await saved(MediaType.MOVIE, 101, [18]);
+    await saved(MediaType.TV, 102, [18]);
+    await saved(MediaType.MOVIE, 103, [16]);
+    await saved(MediaType.TV, 104, [16]);
+    await saved(MediaType.MOVIE, 105, [99]);
+    await saved(MediaType.TV, 106, [99]);
+    await saved(MediaType.MOVIE, 107, [16, 99]);
+    await saved(MediaType.TV, 108, null);
+    await saved(MediaType.MOVIE, 109, []);
+    await saved(MediaType.MOVIE, 110, [199]); // Never match a substring.
+    await saved(MediaType.MOVIE, 105, [99], 2); // Same identity, different owner.
+
+    const ids = (body: { results: { tmdbId: number }[] }) =>
+      body.results.map((row) => row.tmdbId).sort((a, b) => a - b);
+    const expected: Record<string, number[]> = {
+      all: [101, 102, 103, 104, 105, 106, 107, 108, 109, 110],
+      movies: [101, 109, 110],
+      series: [102],
+      animation: [103, 104, 107],
+      documentary: [105, 106, 107],
+    };
+    for (const [category, members] of Object.entries(expected)) {
+      const response = await list(`&category=${category}`);
+      assert.equal(response.status, 200, JSON.stringify(response.body));
+      assert.equal(response.body.totalResults, members.length, category);
+      assert.deepEqual(ids(response.body), members, category);
+      assert.equal(response.body.totalPages, 1);
+    }
+    assert.equal(transportCalls.length, 0);
+  });
+
+  it('filters Documentary across pages, all sorts and owner scopes without enrichment', async () => {
+    for (let id = 1; id <= 23; id++) {
+      await saved(id % 2 ? MediaType.MOVIE : MediaType.TV, id, [99]);
+    }
+    await saved(MediaType.TV, 900, [99], 2);
+    for (const sort of ['added_desc', 'added_asc', 'title_asc', 'title_desc']) {
+      const first = await list(`&category=documentary&sort=${sort}&page=1`);
+      const second = await list(`&category=documentary&sort=${sort}&page=2`);
+      assert.equal(first.status, 200, sort);
+      assert.equal(second.status, 200, sort);
+      assert.equal(first.body.totalResults, 23);
+      assert.equal(first.body.totalPages, 2);
+      assert.equal(first.body.results.length, 20);
+      assert.equal(second.body.results.length, 3);
+      assert.equal(
+        new Set(
+          [...first.body.results, ...second.body.results].map(
+            (row: { tmdbId: number }) => row.tmdbId
+          )
+        ).size,
+        23
+      );
+    }
+    assert.equal(
+      (await list('&category=documentary').set('x-test-user', '2')).body
+        .totalResults,
+      1
+    );
+    assert.equal(
+      (
+        await list('&category=documentary&owner=all').set(
+          'x-test-role',
+          'viewer'
+        )
+      ).body.totalResults,
+      24
+    );
+    assert.equal((await list('&category=documentary&owner=all')).status, 403);
+    assert.equal(
+      (
+        await request(app).get(
+          '/api/v1/discover/watchlist?category=documentary&watched=watched&libraryStatus=any'
+        )
+      ).body.totalResults,
+      0
+    );
+    assert.equal(
+      (
+        await request(app).get(
+          '/api/v1/discover/watchlist?category=documentary&watched=all&libraryStatus=active'
+        )
+      ).body.totalResults,
+      0
+    );
+    assert.equal(transportCalls.length, 0);
+  });
+
+  it('composes Documentary with current-user watched and physical-owned filters', async () => {
+    await saved(MediaType.MOVIE, 501, [99]);
+    await saved(MediaType.TV, 502, [99]);
+    const user = await getRepository(User).findOneByOrFail({ id: 1 });
+    await getRepository(UserMediaState).save(
+      new UserMediaState({
+        user,
+        mediaType: MediaType.MOVIE,
+        tmdbId: 501,
+        jellyfinPlayed: true,
+      })
+    );
+    const media = await getRepository(Media).save(
+      new Media({ tmdbId: 501, mediaType: MediaType.MOVIE })
+    );
+    const canonical = await getRepository(CanonicalMedia).save(
+      new CanonicalMedia({
+        mediaType: LibraryMediaType.MOVIE,
+        currentMediaId: media.id,
+      })
+    );
+    await getRepository(LibraryPresence).save(
+      new LibraryPresence({
+        canonicalMediaId: canonical.id,
+        sourceSystem: 'radarr',
+        sourceScope: 'fixture',
+        sourceItemId: '501',
+        firstObservedAt: new Date('2026-01-01T00:00:00Z'),
+        servarrHasFile: true,
+        isCurrent: true,
+      })
+    );
+    const read = (watched: string, libraryStatus: string) =>
+      request(app).get(
+        `/api/v1/discover/watchlist?category=documentary&watched=${watched}&libraryStatus=${libraryStatus}`
+      );
+    for (const [watched, status, expected] of [
+      ['watched', 'active', 501],
+      ['not_watched', 'absent', 502],
+    ] as const) {
+      const response = await read(watched, status);
+      assert.equal(response.status, 200, JSON.stringify(response.body));
+      assert.equal(response.body.totalResults, 1);
+      assert.equal(response.body.results[0].tmdbId, expected);
+    }
+    assert.equal((await read('watched', 'absent')).body.totalResults, 0);
+    assert.equal((await read('not_watched', 'active')).body.totalResults, 0);
+    const narrowed = await request(app).get(
+      '/api/v1/discover/watchlist?category=documentary&genre=99&mediaType=movie&watched=watched&libraryStatus=active'
+    );
+    assert.equal(narrowed.status, 200);
+    assert.deepEqual(
+      narrowed.body.results.map((row: { tmdbId: number }) => row.tmdbId),
+      [501]
+    );
+    const incompatible = await request(app).get(
+      '/api/v1/discover/watchlist?category=documentary&genre=99&mediaType=tv&watched=watched&libraryStatus=active'
+    );
+    assert.equal(incompatible.status, 200);
+    assert.equal(incompatible.body.totalResults, 0);
+    assert.equal(transportCalls.length, 0);
+  });
 });
 
 describe('Personal Watchlist batch membership', () => {

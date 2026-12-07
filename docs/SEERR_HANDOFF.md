@@ -96,16 +96,47 @@ availability, and completion never create or remove membership. Cross-user
 enriched views require administrator authority or the purpose-built
 `WATCHLIST_VIEW` permission; `MANAGE_REQUESTS` alone is insufficient.
 
-Phase 4 Watchlist media-summary publication is authorized from the isolated
-`feat/watchlist-media-summary-phase4` worktree. Only the existing
+Phase 4 Watchlist media-summary was published in PR #73, integrated at
+`404a85891791d035430e61f98a4f74ca0a4da767` as `custom-v1.0.59`, and is
+operator-confirmed operational on the NAS. Only the existing
 `includeArtwork=true` page enrichment projects optional overview, TMDb votes
 and validated genre fallback from its existing details request. Stored genre
 metadata is not written, and owner/paging/deadline/cache/three-worker limits
 are unchanged. Mosaic Phase 4 physical-TV presentation and interaction passed
 25/25 operator checks (Discover Movies and Shows 8/8, Watchlist V2 header 8/8,
-interaction regression 9/9). Enhanced Seerr integration remains untested until
-the published backend is deployed; publication does not authorize NAS deployment
-or Mosaic publication.
+interaction regression 9/9). The operator subsequently passed all five
+enhanced-Seerr integration checks: Phase 4 acceptance is 30/30, with zero
+observed failures. Mosaic remains unpublished.
+
+The consolidated Phase 5A/5B/5C Watchlist filtering candidate is approved for
+Seerr publication from an isolated worktree based on merged PR #73. Phase 5A
+adds cross-media stored-genre 99 filtering; general Movies/Shows now exclude
+genres 16 and 99 for all clients.
+Seerr Web exposes the same fifth category. Older four-button clients continue
+to show documentaries in All, not Movies or Shows. No new endpoint, metadata
+request, or migration is involved.
+
+Phase 5B/5C is layered on the same worktree, with a recoverable
+Phase 5A snapshot at `C:\Projects\Wholphin\jellyfin\.codex-tmp\seerr-watchlist-phase5a-snapshot-20261207`.
+The two existing Watchlist GET routes now optionally accept `mediaType=movie|tv`
+and `genre` as up to 32 comma-separated positive TMDb IDs, with exact-ID AND
+matching against stored genres before count/pagination. Omission retains the
+old contract; Plex rejects unsupported new filters rather than silently
+ignoring them. The Web Watchlist reuses its existing GenreSelector and only
+sends a saved genre selection after an unfiltered response verifies the local
+source. See external `SEERR_WATCHLIST_NATIVE_GENRE_FILTERING_PHASE_5BC.md`
+for test evidence and PostgreSQL/performance limitations. The reconciled local
+candidate passed 2,284 tests in 357 suites, focused Watchlist/Web tests,
+server/client typechecks, server build, i18n consistency, lint (zero errors,
+19 existing warnings), formatting, runtime OpenAPI validation, and
+`git diff --check`. The diagnostic Webpack Web build passed previously; the
+normal local Turbopack build remains blocked by this isolated worktree's
+dependency junction, so the normal hosted build is a publication gate.
+PostgreSQL execution and production-scale query cost remain unverified.
+Mosaic's emulator displayed the native genre selector, but its filtered read
+failed against the older deployed backend. Publication does not authorize NAS
+deployment or Mosaic publication; live integration and physical-TV acceptance
+remain outstanding.
 
 ### Subtitle issue reporting
 

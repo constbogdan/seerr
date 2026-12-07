@@ -25,6 +25,7 @@ import { useIntl } from 'react-intl';
 import type { MultiValue, SingleValue } from 'react-select';
 import AsyncSelect from 'react-select/async';
 import useSWR from 'swr';
+import { mergeGenreOptions, selectedGenreOptions } from './mergeGenreOptions';
 
 const messages = defineMessages('components.Selector', {
   searchKeywords: 'Search keywords…',
@@ -33,6 +34,8 @@ const messages = defineMessages('components.Selector', {
   searchUsers: 'Select users…',
   starttyping: 'Starting typing to search.',
   nooptions: 'No results.',
+  genreLoadError: 'Could not load genres.',
+  genreId: 'Genre {id}',
   showmore: 'Show More',
   showless: 'Show Less',
   searchStatus: 'Select status...',
@@ -144,7 +147,20 @@ export const CompanySelector = ({
 };
 
 type GenreSelectorProps = (BaseSelectorMultiProps | BaseSelectorSingleProps) & {
-  type: 'movie' | 'tv';
+  type: 'movie' | 'tv' | 'combined';
+  /** Opt-in shared option load for Watchlist; existing Discover consumers retain their fetch behavior. */
+  cacheGenres?: boolean;
+};
+
+const loadGenres = async (type: 'movie' | 'tv' | 'combined') => {
+  if (type !== 'combined') {
+    return (await axios.get<TmdbGenre[]>(`/api/v1/genres/${type}`)).data;
+  }
+  const [movies, tv] = await Promise.all([
+    axios.get<TmdbGenre[]>('/api/v1/genres/movie'),
+    axios.get<TmdbGenre[]>('/api/v1/genres/tv'),
+  ]);
+  return mergeGenreOptions(movies.data, tv.data);
 };
 
 export const GenreSelector = ({
@@ -153,40 +169,65 @@ export const GenreSelector = ({
   isDisabled,
   onChange,
   type,
+  cacheGenres = false,
 }: GenreSelectorProps) => {
   const intl = useIntl();
-  const [defaultDataValue, setDefaultDataValue] = useState<
+  const [legacyDefault, setLegacyDefault] = useState<
     { label: string; value: number }[] | null
   >(null);
+  const { data: availableGenres, error: genreError } = useSWR(
+    cacheGenres ? ['genre-options', type, intl.locale] : null,
+    () => loadGenres(type),
+    {
+      revalidateIfStale: false,
+      revalidateOnFocus: false,
+      revalidateOnReconnect: false,
+    }
+  );
+  const cachedDefault = useMemo(
+    () =>
+      defaultValue && availableGenres
+        ? selectedGenreOptions(defaultValue, availableGenres, (id) =>
+            intl.formatMessage(messages.genreId, { id })
+          )
+        : null,
+    [availableGenres, defaultValue, intl]
+  );
 
   useEffect(() => {
-    const loadDefaultGenre = async (): Promise<void> => {
-      if (!defaultValue) {
-        return;
-      }
-
-      const genres = defaultValue.split(',');
-
-      const response = await axios.get<TmdbGenre[]>(`/api/v1/genres/${type}`);
-
-      const genreData = genres
-        .filter((genre) => response.data.find((gd) => gd.id === Number(genre)))
-        .map((g) => response.data.find((gd) => gd.id === Number(g)))
-        .map((g) => ({
-          label: g?.name ?? '',
-          value: g?.id ?? 0,
-        }));
-
-      setDefaultDataValue(genreData);
+    if (cacheGenres) return;
+    let active = true;
+    if (!defaultValue) {
+      setLegacyDefault(null);
+    } else {
+      void loadGenres(type)
+        .then((genres) => {
+          if (active) {
+            setLegacyDefault(
+              defaultValue
+                .split(',')
+                .map((id) => genres.find((genre) => genre.id === Number(id)))
+                .filter((genre): genre is TmdbGenre => genre !== undefined)
+                .map((genre) => ({ label: genre.name, value: genre.id }))
+            );
+          }
+        })
+        .catch(() => {
+          if (active) setLegacyDefault(null);
+        });
+    }
+    return () => {
+      active = false;
     };
+  }, [cacheGenres, defaultValue, type]);
 
-    loadDefaultGenre();
-  }, [defaultValue, type]);
+  const defaultDataValue = cacheGenres ? cachedDefault : legacyDefault;
 
   const loadGenreOptions = async (inputValue: string) => {
-    const results = await axios.get<TmdbGenre[]>(`/api/v1/genres/${type}`);
-
-    return results.data
+    const genres = cacheGenres
+      ? (availableGenres ?? [])
+      : await loadGenres(type);
+    return genres
       .map((result) => ({
         label: result.name,
         value: result.id,
@@ -198,7 +239,7 @@ export const GenreSelector = ({
 
   return (
     <AsyncSelect
-      key={`genre-select-${type}-${defaultDataValue}`}
+      key={`genre-select-${type}-${cacheGenres ? intl.locale : ''}-${cacheGenres ? (availableGenres ? 'ready' : 'loading') : ''}-${defaultValue}-${JSON.stringify(defaultDataValue)}`}
       className="react-select-container"
       classNamePrefix="react-select"
       defaultValue={isMulti ? defaultDataValue : defaultDataValue?.[0]}
@@ -207,6 +248,11 @@ export const GenreSelector = ({
       isMulti={isMulti}
       isDisabled={isDisabled}
       loadOptions={loadGenreOptions}
+      noOptionsMessage={() =>
+        genreError
+          ? intl.formatMessage(messages.genreLoadError)
+          : intl.formatMessage(messages.nooptions)
+      }
       placeholder={intl.formatMessage(messages.searchGenres)}
       onChange={(value) => {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
