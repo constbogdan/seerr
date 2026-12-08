@@ -253,27 +253,24 @@ export const createLibraryRouter = (
     }
   });
 
-  router.get(
-    '/collections',
-    isAuthenticated(Permission.ADMIN),
-    async (req, res, next) => {
-      try {
-        const query = collectionsQuery.parse(req.query);
-        return res.status(200).json(
-          await collectionsService.query({
-            ...query,
-            locale: req.locale ?? 'en',
-            completeness:
-              query.completeness as LibraryCollectionCompletenessFilter,
-            sort: query.sort as LibraryCollectionSort,
-            sortDirection: query.sortDirection as LibrarySortDirection,
-          })
-        );
-      } catch (error) {
-        return next(error);
-      }
+  router.get('/collections', isAuthenticated(), async (req, res, next) => {
+    try {
+      const query = collectionsQuery.parse(req.query);
+      const catalogue = await collectionsService.query({
+        ...query,
+        locale: req.locale ?? 'en',
+        completeness: query.completeness as LibraryCollectionCompletenessFilter,
+        sort: query.sort as LibraryCollectionSort,
+        sortDirection: query.sortDirection as LibrarySortDirection,
+      });
+      if (req.user!.hasPermission(Permission.ADMIN))
+        return res.status(200).json(catalogue);
+      const { pageInfo, results, status, stale } = catalogue;
+      return res.status(200).json({ pageInfo, results, status, stale });
+    } catch (error) {
+      return next(error);
     }
-  );
+  });
 
   router.get(
     '/user-availability',

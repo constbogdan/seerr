@@ -904,9 +904,6 @@ components:
         - results
         - status
         - stale
-        - discoveredCollections
-        - failedCollections
-        - refreshedAt
       properties:
         pageInfo:
           type: object
@@ -1311,7 +1308,7 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/WatchlistListItem'
-    WatchlistMembershipResponse:
+    MediaMembershipResponse:
       type: object
       additionalProperties: false
       required: [results]
@@ -1323,7 +1320,7 @@ components:
           items:
             type: object
             additionalProperties: false
-            required: [mediaType, tmdbId, onWatchlist]
+            required: [mediaType, tmdbId, membership]
             properties:
               mediaType:
                 type: string
@@ -1332,7 +1329,24 @@ components:
                 type: integer
                 minimum: 1
                 maximum: 9007199254740991
-              onWatchlist: { type: boolean }
+              membership:
+                type: object
+                additionalProperties: false
+                properties:
+                  watchlist: { type: string, enum: [member, absent, unknown] }
+                  fresh: { type: string, enum: [member, absent, unknown] }
+                  leavingSoon: { type: string, enum: [member, absent, unknown] }
+                  collections:
+                    type: object
+                    additionalProperties: false
+                    required: [state]
+                    properties:
+                      state: { type: string, enum: [member, absent, unknown] }
+                      collectionIds:
+                        type: array
+                        minItems: 1
+                        maxItems: 1
+                        items: { type: integer, minimum: 1 }
     WatchlistHistoryOccurrence:
       type: object
       required: [id, mediaType, tmdbId, state, startedAt]
@@ -7188,41 +7202,6 @@ paths:
           $ref: '#/components/responses/WatchlistError'
         '409':
           $ref: '#/components/responses/WatchlistError'
-  /watchlist/membership:
-    get:
-      summary: Check the authenticated user's local Watchlist membership
-      description: |
-        Checks Watchlist rows directly, even when their optional Media link is absent.
-        Accepts at most 100 input identities before deduplication, retaining first-occurrence order.
-        Movie and TV IDs are distinct. No owner/user override is accepted, including for administrators.
-        This checks local membership only; it does not query a remote Plex Watchlist.
-        A lookup failure returns an error, never an empty successful result.
-      tags:
-        - watchlist
-      parameters:
-        - in: query
-          name: items
-          required: true
-          description: Comma-separated movie or tv identities with positive safe-integer decimal TMDB IDs; no whitespace or leading zeroes.
-          example: movie:123,tv:456
-          schema:
-            type: string
-            minLength: 1
-            maxLength: 2300
-            pattern: '^(movie|tv):[1-9][0-9]{0,15}(,(movie|tv):[1-9][0-9]{0,15}){0,99}$'
-      responses:
-        '200':
-          description: Explicit present/absent membership for every distinct requested identity
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/WatchlistMembershipResponse'
-        '400':
-          $ref: '#/components/responses/WatchlistError'
-        '403':
-          $ref: '#/components/responses/WatchlistError'
-        '500':
-          $ref: '#/components/responses/WatchlistError'
   /watchlist/history:
     get:
       summary: Get durable Watchlist intent history
@@ -7997,7 +7976,7 @@ paths:
   /library/collections:
     get:
       summary: Browse TMDB collections represented in the current Library
-      description: Discovers confirmed collection identities from current Library Movies, then returns a bounded cached collection projection with strict availability counts.
+      description: Authenticated readers receive the bounded catalogue and availability counts. Administrator-only discovery diagnostics are omitted for ordinary users. Management routes remain restricted.
       tags: [library]
       parameters:
         - in: query
@@ -8028,7 +8007,6 @@ paths:
             application/json:
               schema:
                 { $ref: '#/components/schemas/LibraryCollectionsResponse' }
-        '403': { description: Administrator permission required }
   /library/user-availability:
     get:
       summary: Get Library filter-user availability
@@ -10615,6 +10593,46 @@ paths:
                       $ref: '#/components/schemas/CreditCrew'
                   id:
                     type: number
+  /media/membership:
+    get:
+      summary: Read selected media membership dimensions for typed TMDB identities
+      description: |
+        Accepts 1-100 supplied identities before deduplication and retains first-occurrence order.
+        Types is required; only requested dimensions are returned. Watchlist is scoped to the
+        authenticated user. Fresh and Leaving Soon use their default global eligibility;
+        Collections uses persisted known movie relationships, including stale last-known evidence.
+        Missing collection evidence is unknown, while TV Collections is absent. No availability,
+        playback, acquisition, quality or administrator diagnostics are returned. An evaluation
+        failure is never reported as confirmed absence.
+      tags: [media]
+      parameters:
+        - in: query
+          name: items
+          required: true
+          description: Comma-separated movie or tv identities with positive safe-integer decimal TMDB IDs, without whitespace or leading zeroes.
+          example: movie:123,tv:456
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 2300
+            pattern: '^(movie|tv):[1-9][0-9]{0,15}(,(movie|tv):[1-9][0-9]{0,15}){0,99}$'
+        - in: query
+          name: types
+          required: true
+          description: Nonempty comma-separated unique membership dimensions.
+          example: watchlist,fresh,leavingSoon,collections
+          schema:
+            type: string
+            pattern: '^(watchlist|fresh|leavingSoon|collections)(,(watchlist|fresh|leavingSoon|collections)){0,3}$'
+      responses:
+        '200':
+          description: Exactly one result per distinct requested identity with only selected dimensions
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MediaMembershipResponse' }
+        '400': { $ref: '#/components/responses/WatchlistError' }
+        '403': { $ref: '#/components/responses/WatchlistError' }
+        '500': { $ref: '#/components/responses/WatchlistError' }
   /media:
     get:
       summary: Get media

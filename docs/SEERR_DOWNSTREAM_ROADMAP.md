@@ -83,10 +83,22 @@ downstream home.
 - [x] Preserve durable Watchlist intent occurrences and legacy SATISFIED history.
       Current completion enriches explicit membership; it does not automatically
       satisfy or remove Movie/Series intent.
-- [ ] Complete the approved consolidated Phase 5A/5B/5C Watchlist filtering
-      publication and verify the hosted release. It reuses the existing
-      local query, exact stored-genre predicates, native Web selector and API
-      routes; no facets, migration or new endpoint are involved.
+- [x] Publish the consolidated Phase 5A/5B/5C Watchlist filtering in PR #74
+      (`custom-v1.0.60`); the operator reports Seerr Web filtering deployed and
+      Mosaic V2 physical-TV filtering accepted 40/40. The actual NAS digest is
+      not independently verified.
+- [x] Complete local Phase 6C review of the authenticated typed
+      `/media/membership` foundation and ordinary-user Collections catalogue
+      read. Phase 6C replaces the downstream-only Watchlist membership
+      route, reuses feature-owned predicates and persisted Collection
+      observations, and has no migration or background job. Local validation
+      passed 2,292 tests in 358 suites; the operator authorized Seerr publication
+      through the protected PR and automated release workflow.
+      Deployment, Mosaic publication and cross-surface badge rollout are separate
+      gates. The old route is intentionally removed, so the published Mosaic
+      client will lose Watchlist membership reads if this Seerr version is
+      deployed before its replacement client; see
+      [Media membership read contract](MEDIA_MEMBERSHIP.md).
 - [x] Add hardened administrator Movie/Series/Season removal, durable manual
       and bounded automatic schedules, activity cancellation, acquisition safety,
       and the ordinary-user Leaving Soon projection. Foundation hydration remains

@@ -18,6 +18,78 @@ const at = (day: number) =>
   new Date(`2026-11-${String(day).padStart(2, '0')}T00:00:00Z`);
 
 describe('persistent movie collection membership', () => {
+  it('reads stale last-known and unowned observations without provider fallback or canonical reconciliation', async () => {
+    const canonical = await getRepository(CanonicalMedia).save(
+      new CanonicalMedia({
+        mediaType: LibraryMediaType.MOVIE,
+        tmdbCollectionId: 90,
+        collectionMembershipHydratedAt: at(1),
+      })
+    );
+    await getRepository(CanonicalMediaIdentity).save(
+      new CanonicalMediaIdentity({
+        canonicalMediaId: canonical.id,
+        mediaType: LibraryMediaType.MOVIE,
+        provider: 'tmdb',
+        sourceScope: '',
+        value: '800',
+      })
+    );
+    await getRepository(MovieCollectionObservation).save([
+      new MovieCollectionObservation({
+        tmdbId: 800,
+        tmdbCollectionId: 91,
+        observedAt: at(2),
+      }),
+      new MovieCollectionObservation({
+        tmdbId: 801,
+        tmdbCollectionId: null,
+        observedAt: at(1),
+      }),
+      new MovieCollectionObservation({
+        tmdbId: 802,
+        tmdbCollectionId: 92,
+        observedAt: at(1),
+      }),
+    ]);
+    let providerCalls = 0;
+    const service = new MovieCollectionMembershipService(
+      undefined,
+      () => ({
+        getMovieForScan: async () => {
+          providerCalls++;
+          throw new Error('unexpected provider call');
+        },
+      }),
+      () => new Date('2027-01-01T00:00:00Z')
+    );
+    const result = await service.knownOnly([
+      movie(800)[0],
+      movie(801)[0],
+      movie(802)[0],
+      movie(803)[0],
+    ]);
+    assert.deepEqual(result.get(800)?.membership, {
+      kind: 'collection',
+      collectionId: 91,
+    });
+    assert.deepEqual(result.get(801)?.membership, { kind: 'standalone' });
+    assert.deepEqual(result.get(802)?.membership, {
+      kind: 'collection',
+      collectionId: 92,
+    });
+    assert.deepEqual(result.get(803)?.membership, { kind: 'unresolved' });
+    assert.equal(result.get(801)?.stale, true);
+    assert.equal(providerCalls, 0);
+    assert.equal(
+      (
+        await getRepository(CanonicalMedia).findOneByOrFail({
+          id: canonical.id,
+        })
+      ).tmdbCollectionId,
+      90
+    );
+  });
   it('captures request metadata without replacing an existing newer association', async () => {
     const service = new MovieCollectionMembershipService();
     assert.equal(

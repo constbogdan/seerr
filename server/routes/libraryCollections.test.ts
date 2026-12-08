@@ -57,7 +57,8 @@ const createApp = (
     if (role) {
       req.user = {
         id: 1,
-        hasPermission: () => role === 'admin',
+        hasPermission: (permission: number) =>
+          permission === 0 || role === 'admin',
       } as unknown as Express.Request['user'];
     }
     next();
@@ -99,11 +100,25 @@ describe('Library collections API', () => {
     assert.equal(response.body.status, 'pending');
     assert.deepEqual(response.body.results, []);
   });
-  it('requires administrator permission', async () => {
+  it('allows ordinary authenticated readers without disclosing administrator diagnostics', async () => {
     const response = await request(app)
       .get('/library/collections')
       .set('x-test-role', 'user');
-    assert.equal(response.status, 403);
+    assert.equal(response.status, 200);
+    assert.equal(response.body.results[0].availableMovies, 1);
+    assert.deepEqual(Object.keys(response.body).sort(), [
+      'pageInfo',
+      'results',
+      'stale',
+      'status',
+    ]);
+    const admin = await request(app)
+      .get('/library/collections')
+      .set('x-test-role', 'admin');
+    assert.equal(admin.status, 200);
+    assert.equal(admin.body.discoveredCollections, 1);
+    assert.equal(admin.body.failedCollections, 0);
+    assert.equal((await request(app).get('/library/collections')).status, 403);
   });
 
   it('validates and forwards collection pagination, filtering, and sorting', async () => {

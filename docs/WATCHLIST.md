@@ -6,30 +6,12 @@ preference signals do not add or remove Watchlist membership.
 
 ## Personal API foundations for Mosaic
 
-`GET /api/v1/watchlist/membership?items=movie:123,tv:456` checks the
-authenticated user's **local** Watchlist rows directly, including memberships
-whose optional Media link is missing. It does not query a remote Plex Watchlist.
-No owner/user query override is accepted, even for an administrator. Existing
-delegated `WATCHLIST_VIEW` reads on other routes are unchanged.
-
-The endpoint accepts 1–100 comma-separated typed identities **before
-deduplication**, retaining first-occurrence order. Types are `movie` and `tv`;
-IDs are positive safe decimal integers without leading zeroes or whitespace.
-Movie and TV identities remain distinct even when their numeric IDs match.
-A single parameterized owner-scoped query returns only:
-
-```json
-{
-  "results": [
-    { "mediaType": "movie", "tmdbId": 123, "onWatchlist": true },
-    { "mediaType": "tv", "tmdbId": 456, "onWatchlist": false }
-  ]
-}
-```
-
-Invalid/missing/oversized input returns 400; unauthenticated access returns 403.
-A database failure returns an error, never a successful empty result or false
-absence. No membership cache or new persistence is involved.
+Personal membership is now the `watchlist` dimension of authenticated
+`GET /api/v1/media/membership`. It still checks the current user's local
+Watchlist rows, including rows without a Media link; no owner override or
+remote Plex lookup is involved. See [MEDIA_MEMBERSHIP.md](MEDIA_MEMBERSHIP.md)
+for the bounded typed-key and failure contract. Existing delegated
+`WATCHLIST_VIEW` reads on other routes are unchanged.
 
 Existing local list reads optionally accept `includeArtwork=true`. Omitted or
 false leaves their response shape and provider work unchanged. When requested,

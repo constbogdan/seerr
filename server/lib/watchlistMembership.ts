@@ -15,24 +15,20 @@ const identity = z
   })
   .refine(({ tmdbId }) => Number.isSafeInteger(tmdbId));
 
-export const watchlistMembershipQuery = z
-  .object({
-    items: z
-      .string()
-      .max(WATCHLIST_MEMBERSHIP_MAX_ITEMS * 23)
-      .transform((value) => value.split(','))
-      .pipe(z.array(identity).min(1).max(WATCHLIST_MEMBERSHIP_MAX_ITEMS))
-      .transform((items) => [
-        ...new Map(
-          items.map((item) => [`${item.mediaType}:${item.tmdbId}`, item])
-        ).values(),
-      ]),
-  })
-  .strict();
+export const membershipItemsSchema = z
+  .string()
+  .max(WATCHLIST_MEMBERSHIP_MAX_ITEMS * 23)
+  .transform((value) => value.split(','))
+  .pipe(z.array(identity).min(1).max(WATCHLIST_MEMBERSHIP_MAX_ITEMS))
+  .transform((items) => [
+    ...new Map(
+      items.map((item) => [`${item.mediaType}:${item.tmdbId}`, item])
+    ).values(),
+  ]);
 
 export const getWatchlistMembership = async (
   userId: number,
-  items: z.infer<typeof watchlistMembershipQuery>['items']
+  items: z.infer<typeof membershipItemsSchema>
 ): Promise<WatchlistMembershipResponse> => {
   // One bounded query, independent of the optional/reconstructable Media link.
   const rows = await getRepository(Watchlist)

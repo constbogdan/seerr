@@ -87,6 +87,7 @@ describe('shared application navigation', () => {
       'series',
       'leaving-soon',
       'requests',
+      'collections',
     ]);
     assert.deepEqual(
       visibleIds(Permission.REQUEST),
