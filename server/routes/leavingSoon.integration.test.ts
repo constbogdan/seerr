@@ -5,7 +5,10 @@ import {
   RemovalTargetType,
 } from '@server/constants/removal';
 import { getRepository } from '@server/datasource';
-import { CanonicalMedia } from '@server/entity/CanonicalMedia';
+import {
+  CanonicalMedia,
+  CanonicalMediaIdentity,
+} from '@server/entity/CanonicalMedia';
 import { LibraryPresence } from '@server/entity/LibraryHistory';
 import { RemovalSchedule } from '@server/entity/RemovalSchedule';
 import { LibraryService } from '@server/lib/library';
@@ -118,6 +121,45 @@ const read = async (query = '') => {
 };
 
 describe('Leaving Soon sorted Library projection', () => {
+  it('uses the same current and active/deferred predicate for targeted typed identities', async () => {
+    const make = async (
+      mediaType: LibraryMediaType,
+      id: number,
+      status: RemovalScheduleStatus,
+      historical = false
+    ) => {
+      const item = await currentItem(mediaType, `${mediaType} ${id}`);
+      await getRepository(CanonicalMediaIdentity).save(
+        new CanonicalMediaIdentity({
+          canonicalMediaId: item.id,
+          mediaType,
+          provider: 'tmdb',
+          sourceScope: '',
+          value: String(id),
+        })
+      );
+      await schedule(item, day(20), status);
+      if (historical)
+        await getRepository(LibraryPresence).update(
+          { canonicalMediaId: item.id },
+          { isCurrent: false, servarrHasFile: false }
+        );
+      return item;
+    };
+    await make(LibraryMediaType.MOVIE, 101, RemovalScheduleStatus.ACTIVE);
+    await make(LibraryMediaType.SERIES, 101, RemovalScheduleStatus.DEFERRED);
+    await make(LibraryMediaType.MOVIE, 102, RemovalScheduleStatus.CANCELLED);
+    await make(LibraryMediaType.MOVIE, 103, RemovalScheduleStatus.COMPLETED);
+    await make(LibraryMediaType.MOVIE, 104, RemovalScheduleStatus.ACTIVE, true);
+    const result = await service.leavingSoonMembership([
+      { mediaType: 'movie', tmdbId: 101 },
+      { mediaType: 'tv', tmdbId: 101 },
+      { mediaType: 'movie', tmdbId: 102 },
+      { mediaType: 'movie', tmdbId: 103 },
+      { mediaType: 'movie', tmdbId: 104 },
+    ]);
+    assert.deepEqual([...result].sort(), ['movie:101', 'tv:101']);
+  });
   it('returns an empty successful page when no current item has an actionable schedule', async () => {
     await currentItem(LibraryMediaType.MOVIE, 'Unscheduled');
     const response = await read();

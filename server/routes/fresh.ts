@@ -6,16 +6,15 @@ import type {
 } from '@server/api/themoviedb/interfaces';
 import { FRESH_PAGE_SIZE } from '@server/constants/fresh';
 import dataSource from '@server/datasource';
-import FreshDiscovery from '@server/entity/FreshDiscovery';
 import Media from '@server/entity/Media';
 import { hasFreshContentFilters } from '@server/lib/fresh/contentFilters';
-import { freshSourceKey } from '@server/lib/fresh/engine';
 import {
   FRESH_FILTER_MAX_ITEMS,
   FreshFilterSnapshots,
   isFreshMetricSort,
   selectFreshSnapshotRows,
 } from '@server/lib/fresh/filterSnapshot';
+import { buildFreshPopulationQuery } from '@server/lib/fresh/population';
 import {
   freshPresentationKey,
   resolveFreshPresentationOutcomes,
@@ -63,47 +62,13 @@ export const createFreshRoutes = ({
         });
       const now = new Date();
       stage = 'population_count';
-      const query = database
-        .getRepository(FreshDiscovery)
-        .createQueryBuilder('discovery')
-        .select('discovery.mediaType', 'mediaType')
-        .addSelect('discovery.tmdbId', 'tmdbId')
-        .addSelect('MAX(discovery.discoveredAt)', 'discoveredAt')
-        .addSelect('MIN(discovery.title)', 'title')
-        .where('discovery.sourceKey = :sourceKey', {
-          sourceKey: freshSourceKey(settings),
-        })
-        .andWhere(
-          'discovery.discoveredAt >= :cutoff AND discovery.discoveredAt <= :now',
-          {
-            cutoff: new Date(
-              now.getTime() - settings.freshVisibilityDays * 86400000
-            ),
-            now,
-          }
-        )
-        .andWhere(
-          'NOT EXISTS (SELECT 1 FROM blocklist blocked WHERE blocked."tmdbId" = discovery."tmdbId" AND blocked."mediaType" = discovery."mediaType")'
-        )
-        .groupBy('discovery.mediaType')
-        .addGroupBy('discovery.tmdbId');
-      if (req.query.mediaType === 'movie' || req.query.mediaType === 'tv')
-        query.andWhere('discovery.mediaType = :mediaType', {
-          mediaType: req.query.mediaType,
-        });
-      if (category) {
-        const column =
-          category === 'animation' ? 'isAnimation' : 'isDocumentary';
-        query.andWhere(
-          `EXISTS (SELECT 1 FROM fresh_discovery anchor WHERE
-            anchor."sourceKey" = discovery."sourceKey" AND
-            anchor."mediaType" = discovery."mediaType" AND
-            anchor."tmdbId" = discovery."tmdbId" AND
-            anchor."eventKey" = CASE WHEN discovery."mediaType" = 'movie' THEN 'movie' ELSE 'series' END AND
-            anchor."${column}" = :classified)`,
-          { classified: true }
-        );
-      }
+      const query = buildFreshPopulationQuery(database, settings, now, {
+        mediaType:
+          req.query.mediaType === 'movie' || req.query.mediaType === 'tv'
+            ? req.query.mediaType
+            : undefined,
+        category: category as 'animation' | 'documentary' | undefined,
+      });
       const count = await database
         .createQueryBuilder()
         .select('COUNT(*)', 'count')

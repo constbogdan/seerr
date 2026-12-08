@@ -2856,6 +2856,77 @@ export class LibraryService {
     return this.executeQuery(input, 'legacy');
   }
 
+  /** Targeted identity read through the same current/scheduled predicate as Leaving Soon. */
+  public async leavingSoonMembership(
+    items: { mediaType: 'movie' | 'tv'; tmdbId: number }[]
+  ): Promise<Set<string>> {
+    if (!items.length) return new Set();
+    const movieIds = items
+      .filter((item) => item.mediaType === 'movie')
+      .map((item) => String(item.tmdbId));
+    const seriesIds = items
+      .filter((item) => item.mediaType === 'tv')
+      .map((item) => String(item.tmdbId));
+    const query = this.buildBase(
+      {
+        take: items.length,
+        skip: 0,
+        scope: 'current',
+        mediaType: 'all',
+        watchlist: 'any',
+        watched: 'any',
+        scheduled: 'yes',
+        sort: 'removalDue',
+        sortDirection: 'asc',
+      },
+      'legacy'
+    )
+      .innerJoin(
+        CanonicalMediaIdentity,
+        'membership_identity',
+        'membership_identity.canonicalMediaId = canonical.id AND membership_identity.mediaType = canonical.mediaType AND membership_identity.provider = :membershipProvider AND membership_identity.sourceScope = :membershipSourceScope',
+        { membershipProvider: 'tmdb', membershipSourceScope: '' }
+      )
+      .select('membership_identity.mediaType', 'mediaType')
+      .addSelect('membership_identity.value', 'tmdbId');
+    if (movieIds.length && seriesIds.length)
+      query.andWhere(
+        '((membership_identity.mediaType = :membershipMovieType AND membership_identity.value IN (:...membershipMovieIds)) OR (membership_identity.mediaType = :membershipSeriesType AND membership_identity.value IN (:...membershipSeriesIds)))',
+        {
+          membershipMovieType: LibraryMediaType.MOVIE,
+          membershipSeriesType: LibraryMediaType.SERIES,
+          membershipMovieIds: movieIds,
+          membershipSeriesIds: seriesIds,
+        }
+      );
+    else if (movieIds.length)
+      query.andWhere(
+        'membership_identity.mediaType = :membershipMovieType AND membership_identity.value IN (:...membershipMovieIds)',
+        {
+          membershipMovieType: LibraryMediaType.MOVIE,
+          membershipMovieIds: movieIds,
+        }
+      );
+    else
+      query.andWhere(
+        'membership_identity.mediaType = :membershipSeriesType AND membership_identity.value IN (:...membershipSeriesIds)',
+        {
+          membershipSeriesType: LibraryMediaType.SERIES,
+          membershipSeriesIds: seriesIds,
+        }
+      );
+    const rows = await query.getRawMany<{
+      mediaType: LibraryMediaType;
+      tmdbId: string;
+    }>();
+    return new Set(
+      rows.map(
+        (row) =>
+          `${row.mediaType === LibraryMediaType.SERIES ? 'tv' : 'movie'}:${row.tmdbId}`
+      )
+    );
+  }
+
   public async queryCandidateForParity(
     input: LibraryQuery
   ): Promise<LibraryResultsResponse> {

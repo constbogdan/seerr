@@ -345,6 +345,22 @@ export class MovieCollectionMembershipService {
     return result;
   }
 
+  /** Bounded persisted read for badges: no provider fallback or canonical write. */
+  public async knownOnly(
+    identities: TypedMovieIdentity[]
+  ): Promise<Map<number, MovieCollectionResolution>> {
+    const ids = [
+      ...new Set(
+        identities.map((identity) => {
+          if (identity.mediaType !== 'movie' || !positiveId(identity.tmdbId))
+            throw new Error('Invalid typed TMDB movie identity');
+          return identity.tmdbId;
+        })
+      ),
+    ];
+    return this.readKnown(ids, false);
+  }
+
   private deferRetry(id: number): void {
     if (this.retryAt.size >= MAX_RETRY_KEYS) {
       const oldest = this.retryAt.keys().next().value;

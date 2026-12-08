@@ -2,14 +2,25 @@ import PlexTvAPI from '@server/api/plextv';
 import TheMovieDb from '@server/api/themoviedb';
 import { LibraryMediaType } from '@server/constants/libraryHistory';
 import { MediaType } from '@server/constants/media';
+import {
+  RemovalScheduleOrigin,
+  RemovalScheduleStatus,
+  RemovalTargetType,
+} from '@server/constants/removal';
 import dataSource, { getRepository } from '@server/datasource';
-import { CanonicalMedia } from '@server/entity/CanonicalMedia';
+import {
+  CanonicalMedia,
+  CanonicalMediaIdentity,
+} from '@server/entity/CanonicalMedia';
 import { LibraryPresence } from '@server/entity/LibraryHistory';
 import Media from '@server/entity/Media';
+import { MovieCollectionObservation } from '@server/entity/MovieCollectionObservation';
+import { RemovalSchedule } from '@server/entity/RemovalSchedule';
 import { User } from '@server/entity/User';
 import { UserMediaState } from '@server/entity/UserMediaState';
 import { Watchlist } from '@server/entity/Watchlist';
 import type { WatchlistResponse } from '@server/interfaces/api/discoverInterfaces';
+import { mediaMembershipQuery } from '@server/lib/mediaMembership';
 import { Permission } from '@server/lib/permissions';
 import {
   getWatchlistForUser,
@@ -19,9 +30,9 @@ import {
   WATCHLIST_ARTWORK_CONCURRENCY,
   enrichWatchlistArtwork,
 } from '@server/lib/watchlistArtwork';
-import { watchlistMembershipQuery } from '@server/lib/watchlistMembership';
 import { isAuthenticated } from '@server/middleware/auth';
 import discoverRoutes from '@server/routes/discover';
+import mediaRoutes from '@server/routes/media';
 import userRoutes from '@server/routes/user';
 import watchlistRoutes from '@server/routes/watchlist';
 import { setupTestDb } from '@server/test/db';
@@ -73,6 +84,7 @@ app.use((_req, res, next) => {
   next();
 });
 app.use('/api/v1/watchlist', isAuthenticated(), watchlistRoutes);
+app.use('/api/v1/media', isAuthenticated(), mediaRoutes);
 app.use('/api/v1/discover', isAuthenticated(), discoverRoutes);
 app.use('/api/v1/user', isAuthenticated(), userRoutes);
 app.use(
@@ -129,7 +141,9 @@ const add = async (
     })
   );
 const membership = (items: string) =>
-  request(app).get('/api/v1/watchlist/membership').query({ items });
+  request(app)
+    .get('/api/v1/media/membership')
+    .query({ items, types: 'watchlist' });
 const list = (query = '') =>
   request(app).get(
     `/api/v1/discover/watchlist?watched=all&libraryStatus=any${query}`
@@ -452,6 +466,119 @@ describe('Watchlist Documentary category', () => {
 });
 
 describe('Personal Watchlist batch membership', () => {
+  it('omits unrequested dimensions and reads known collection/Leaving states without metadata work', async () => {
+    await add(MediaType.MOVIE, 123, 1);
+    await getRepository(MovieCollectionObservation).save([
+      new MovieCollectionObservation({
+        tmdbId: 123,
+        tmdbCollectionId: 42,
+        observedAt: new Date('2026-01-01T00:00:00Z'),
+      }),
+      new MovieCollectionObservation({
+        tmdbId: 124,
+        tmdbCollectionId: null,
+        observedAt: new Date('2026-01-01T00:00:00Z'),
+      }),
+    ]);
+    const canonical = await getRepository(CanonicalMedia).save(
+      new CanonicalMedia({ mediaType: LibraryMediaType.MOVIE })
+    );
+    await getRepository(CanonicalMediaIdentity).save(
+      new CanonicalMediaIdentity({
+        canonicalMediaId: canonical.id,
+        mediaType: LibraryMediaType.MOVIE,
+        provider: 'tmdb',
+        sourceScope: '',
+        value: '123',
+      })
+    );
+    await getRepository(LibraryPresence).save(
+      new LibraryPresence({
+        canonicalMediaId: canonical.id,
+        sourceSystem: 'radarr',
+        sourceScope: 'fixture',
+        sourceItemId: '123',
+        addedAt: new Date('2026-01-01T00:00:00Z'),
+        firstObservedAt: new Date('2026-01-01T00:00:00Z'),
+        servarrHasFile: true,
+        isCurrent: true,
+      })
+    );
+    await getRepository(RemovalSchedule).save(
+      new RemovalSchedule({
+        canonicalMediaId: canonical.id,
+        targetType: RemovalTargetType.MOVIE,
+        sourceSystem: 'radarr',
+        sourceScope: 'fixture',
+        origin: RemovalScheduleOrigin.MANUAL,
+        status: RemovalScheduleStatus.ACTIVE,
+        activeKey: `${canonical.id}:all`,
+        scheduledAt: new Date('2026-01-01T00:00:00Z'),
+        removeAt: new Date('2026-12-20T00:00:00Z'),
+      })
+    );
+    const response = await request(app).get('/api/v1/media/membership').query({
+      items: 'movie:123,movie:124,movie:125,tv:123',
+      types: 'watchlist,leavingSoon,collections',
+    });
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    assert.deepEqual(
+      response.body.results.map(
+        (row: { membership: unknown }) => row.membership
+      ),
+      [
+        {
+          watchlist: 'member',
+          leavingSoon: 'member',
+          collections: { state: 'member', collectionIds: [42] },
+        },
+        {
+          watchlist: 'absent',
+          leavingSoon: 'absent',
+          collections: { state: 'absent' },
+        },
+        {
+          watchlist: 'absent',
+          leavingSoon: 'absent',
+          collections: { state: 'unknown' },
+        },
+        {
+          watchlist: 'absent',
+          leavingSoon: 'absent',
+          collections: { state: 'absent' },
+        },
+      ]
+    );
+    assert.equal(transportCalls.length, 0);
+  });
+
+  it('rejects repeated or unknown dimensions and removes the old public route', async () => {
+    for (const types of ['', 'watchlist,watchlist', 'unknown'])
+      assert.equal(
+        (
+          await request(app)
+            .get('/api/v1/media/membership')
+            .query({ items: 'movie:1', types })
+        ).status,
+        400
+      );
+    assert.equal(
+      (
+        await request(app).get(
+          '/api/v1/media/membership?items=movie:1&types=watchlist&types=fresh'
+        )
+      ).status,
+      400
+    );
+    assert.notEqual(
+      (
+        await request(app)
+          .get('/api/v1/watchlist/membership')
+          .query({ items: 'movie:1' })
+      ).status,
+      200
+    );
+  });
   it("returns typed present/absent outcomes, never another user's identical identity", async () => {
     await add(MediaType.MOVIE, 123, 1);
     await add(MediaType.TV, 123, 2);
@@ -459,17 +586,29 @@ describe('Personal Watchlist batch membership', () => {
     assert.equal(response.status, 200, JSON.stringify(response.body));
     assert.deepEqual(response.body, {
       results: [
-        { mediaType: 'movie', tmdbId: 123, onWatchlist: true },
-        { mediaType: 'tv', tmdbId: 123, onWatchlist: false },
-        { mediaType: 'movie', tmdbId: 456, onWatchlist: false },
+        {
+          mediaType: 'movie',
+          tmdbId: 123,
+          membership: { watchlist: 'member' },
+        },
+        { mediaType: 'tv', tmdbId: 123, membership: { watchlist: 'absent' } },
+        {
+          mediaType: 'movie',
+          tmdbId: 456,
+          membership: { watchlist: 'absent' },
+        },
       ],
     });
     assert.deepEqual(
       (await membership('movie:123,tv:123').set('x-test-user', '2')).body
         .results,
       [
-        { mediaType: 'movie', tmdbId: 123, onWatchlist: false },
-        { mediaType: 'tv', tmdbId: 123, onWatchlist: true },
+        {
+          mediaType: 'movie',
+          tmdbId: 123,
+          membership: { watchlist: 'absent' },
+        },
+        { mediaType: 'tv', tmdbId: 123, membership: { watchlist: 'member' } },
       ]
     );
     assert.equal(transportCalls.length, 0);
@@ -498,9 +637,10 @@ describe('Personal Watchlist batch membership', () => {
     await add(MediaType.TV, 456);
     assert.deepEqual(
       (await membership('movie:123,tv:456')).body.results.map(
-        (item: { onWatchlist: boolean }) => item.onWatchlist
+        (item: { membership: { watchlist: string } }) =>
+          item.membership.watchlist
       ),
-      [true, true]
+      ['member', 'member']
     );
   });
 
@@ -520,9 +660,23 @@ describe('Personal Watchlist batch membership', () => {
     assert.equal((await membership('tv:9007199254740991')).status, 200);
   });
 
+  it('keeps safe-integer identities beyond persisted int4 capacity evaluable without false negatives', async () => {
+    const response = await request(app).get('/api/v1/media/membership').query({
+      items: 'movie:9007199254740991',
+      types: 'watchlist,fresh,leavingSoon,collections',
+    });
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    assert.deepEqual(response.body.results[0].membership, {
+      watchlist: 'absent',
+      fresh: 'unknown',
+      leavingSoon: 'absent',
+      collections: { state: 'unknown' },
+    });
+  });
+
   it('rejects missing, malformed, repeated and unsafe query input', async () => {
     assert.equal(
-      (await request(app).get('/api/v1/watchlist/membership')).status,
+      (await request(app).get('/api/v1/media/membership')).status,
       400
     );
     for (const items of [
@@ -543,13 +697,14 @@ describe('Personal Watchlist batch membership', () => {
     assert.equal(
       (
         await request(app).get(
-          '/api/v1/watchlist/membership?items=movie:1&items=tv:2'
+          '/api/v1/media/membership?items=movie:1&items=tv:2&types=watchlist'
         )
       ).status,
       400
     );
     assert.equal(
-      watchlistMembershipQuery.safeParse({ items: ['movie:1'] }).success,
+      mediaMembershipQuery.safeParse({ items: ['movie:1'], types: 'watchlist' })
+        .success,
       false
     );
   });
@@ -563,15 +718,20 @@ describe('Personal Watchlist batch membership', () => {
       assert.equal(
         (
           await request(app)
-            .get(`/api/v1/watchlist/membership?items=movie:123&${override}`)
+            .get(
+              `/api/v1/media/membership?items=movie:123&types=watchlist&${override}`
+            )
             .set('x-test-role', 'admin')
         ).status,
         400
       );
     }
     assert.equal(
-      watchlistMembershipQuery.safeParse({ items: 'movie:123', owner: '2' })
-        .success,
+      mediaMembershipQuery.safeParse({
+        items: 'movie:123',
+        types: 'watchlist',
+        owner: '2',
+      }).success,
       false
     );
   });
@@ -791,8 +951,8 @@ describe('Opt-in Watchlist page artwork', () => {
       404
     );
     assert.equal(
-      (await membership('movie:123')).body.results[0].onWatchlist,
-      true
+      (await membership('movie:123')).body.results[0].membership.watchlist,
+      'member'
     );
     assert.equal(
       (await request(app).delete('/api/v1/watchlist/123?mediaType=movie'))
@@ -800,8 +960,8 @@ describe('Opt-in Watchlist page artwork', () => {
       204
     );
     assert.equal(
-      (await membership('movie:123')).body.results[0].onWatchlist,
-      false
+      (await membership('movie:123')).body.results[0].membership.watchlist,
+      'absent'
     );
     assert.equal(await getRepository(Media).count(), 1);
   });

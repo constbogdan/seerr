@@ -2,6 +2,34 @@
 
 ## Current checkpoint
 
+Phase 6C implements the authenticated media-membership foundation, based on
+integrated downstream-main
+`ff1c4029c523b2d3624a704fb754e0d8f768b9d2` (published as
+`custom-v1.0.60`). It replaces the downstream-only `/watchlist/membership`
+read with selected typed dimensions at `/media/membership`, reusing the
+personal Watchlist lookup, Fresh default-feed eligibility, current/scheduled
+Library predicate and known-only movie Collection observations. Ordinary
+authenticated users can read the existing Collections catalogue through a
+public projection without administrator diagnostics; management stays gated.
+No migration, new store or background job is introduced. Seerr publication and
+the actual release identity are tracked in the external Phase 6C report;
+production deployment and Mosaic publication require separate authorization.
+The dependent Mosaic client remains local and the accepted Phase 5
+APK/checkpoint are preserved. See [the read contract](MEDIA_MEMBERSHIP.md)
+and external Phase 6C reports for
+validation and remaining integration limits. The complete local suite passed
+2,292 tests in 358 suites; server/client typechecks, server build, lint,
+formatting, i18n and a diagnostic Webpack production build passed. The normal
+Turbopack build is blocked locally by the isolated dependency junction, not
+certified by that Webpack run. PostgreSQL runtime and production-scale query
+cost remain unverified. The published Mosaic client at this implementation
+baseline still calls the removed route. The operator expressly waived old-client
+compatibility: deploying Phase 6C Seerr before publishing the replacement
+Mosaic client will break published Mosaic Watchlist membership reads. Coordinate
+deployment and integration acceptance; Seerr publication alone does not validate
+either client compatibility or NAS state. The older baseline notes below are
+historical.
+
 The product baseline is the published v1.0.42 release after PRs #51–#54, not an
 unpublished R13 candidate. See the [package reference](SEERR_DOWNSTREAM_PACKAGE.md)
 for source/digest and deployment evidence boundaries, and the

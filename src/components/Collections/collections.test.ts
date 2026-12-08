@@ -302,7 +302,7 @@ describe('Collections page', () => {
     assert.doesNotMatch(component, /cardComplete|cardIncomplete/);
     assert.doesNotMatch(component, /globalMessages\.collection/);
     assert.doesNotMatch(component, /persistentMetadata=/);
-    assert.match(page, /useRouteGuard\(Permission\.ADMIN\)/);
+    assert.doesNotMatch(page, /useRouteGuard\(Permission\.ADMIN\)/);
   });
 
   it('selects collection-only tooltip and accessible labels by completeness', () => {
