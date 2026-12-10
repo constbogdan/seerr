@@ -215,6 +215,13 @@ requires meaningful focused tests for behavior changed or preserved, and invokes
 prepare-pr only after explicit publication approval. See
 [upstream resolution decisions](UPSTREAM_RESOLUTION_DECISIONS.md).
 
+The generated `.logs/upstream-resolution/pr-<number>/codex-prompt.md` and
+`.upstream-sync/resolution-handoff.json` are ephemeral, ignored review artifacts;
+the handoff remains authenticated to the selected Draft, episode, head and test
+scope. Other untracked files remain subject to scope validation. Neither artifact
+belongs in the committed resolution tree, and ignoring them does not authorize a
+force-add or relax review, ancestry or publication checks.
+
 ## Validation and image boundary
 
 Every sync PR targets `downstream-main` and receives authoritative
