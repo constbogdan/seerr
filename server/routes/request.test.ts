@@ -684,6 +684,47 @@ async function seedTvRequest(
 }
 
 describe('PUT /request/:requestId (tv)', () => {
+  it('rejects missing and empty seasons without modifying the request', async () => {
+    const owner = await seedUser('demo@seerr.dev');
+    const mediaRequest = await seedTvRequest(owner, [1]);
+    const agent = await loginAs('demo@seerr.dev', 'test1234');
+
+    for (const seasons of [undefined, []]) {
+      const response = await agent.put(`/request/${mediaRequest.id}`).send({
+        mediaType: MediaType.TV,
+        seasons,
+      });
+      assert.strictEqual(response.status, 400);
+    }
+
+    const saved = await getRepository(MediaRequest).findOneOrFail({
+      where: { id: mediaRequest.id },
+    });
+    assert.deepStrictEqual(
+      saved.seasons.map((s) => s.seasonNumber),
+      [1]
+    );
+  });
+
+  it('retains the downstream all-seasons edit contract', async () => {
+    const owner = await seedUser('demo@seerr.dev');
+    const mediaRequest = await seedTvRequest(owner, [1]);
+    const agent = await loginAs('demo@seerr.dev', 'test1234');
+    const response = await agent.put(`/request/${mediaRequest.id}`).send({
+      mediaType: MediaType.TV,
+      seasons: 'all',
+    });
+
+    assert.strictEqual(response.status, 200);
+    const saved = await getRepository(MediaRequest).findOneOrFail({
+      where: { id: mediaRequest.id },
+    });
+    assert.deepStrictEqual(
+      saved.seasons.map((s) => s.seasonNumber).sort((a, b) => a - b),
+      [1, 2, 3, 4, 5]
+    );
+  });
+
   it('rejects a media type that does not match the stored request', async () => {
     const owner = await seedUser('demo@seerr.dev');
     const mediaRequest = await seedTvRequest(owner, [1]);
@@ -1146,7 +1187,7 @@ describe('PUT /request/:requestId (advanced options)', () => {
       ...tvOptions,
     });
 
-    assert.strictEqual(res.status, 403);
+    assert.strictEqual(res.status, 400);
   });
 });
 
