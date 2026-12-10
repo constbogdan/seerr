@@ -872,13 +872,51 @@ class ResolveUpstreamTests(unittest.TestCase):
         with self.assertRaisesRegex(resolve.Refusal, "complete classified upstream range"):
             self.execute(IncompleteProvenance(artifact=False))
 
-    def test_logs_are_ignored_and_no_mutating_github_or_destructive_git_commands_exist(self):
-        root, _, _ = self.execute(FakeRunner())
-        self.assertIn(".logs/", (root / ".gitignore").read_text(encoding="utf-8"))
+    def test_no_mutating_github_or_destructive_git_commands_exist(self):
+        self.execute(FakeRunner())
         source = MODULE_PATH.read_text(encoding="utf-8")
         for forbidden in ("gh pr comment", "gh issue", "git reset", "git stash", "git clean",
                           "--force", "git push", "git pull"):
             self.assertNotIn(forbidden, source)
+
+    def test_repository_ignore_policy_excludes_only_resolver_artifacts(self):
+        actual_ignore = (MODULE_PATH.parent.parent / ".gitignore").read_text(encoding="utf-8")
+        with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}):
+            root = self.tracked_root({
+                ".gitignore": actual_ignore,
+                "server/routes/request.ts": "original\n",
+            })
+            prompt = root / ".logs/upstream-resolution/pr-55/codex-prompt.md"
+            handoff = root / ".upstream-sync/resolution-handoff.json"
+            for path in (prompt, handoff):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("diagnostic\n", encoding="utf-8")
+            runner = resolve.Runner()
+            self.assertEqual([], resolve.resolution_paths(runner, root, "HEAD"))
+
+            unrelated = [
+                ".logs/upstream-resolution/pr-55/unrelated.txt",
+                ".upstream-sync/other.json",
+                "unrelated.txt",
+            ]
+            for name in unrelated:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("unrelated\n", encoding="utf-8")
+            paths = resolve.resolution_paths(runner, root, "HEAD")
+            self.assertEqual(sorted(unrelated), paths)
+            with self.assertRaisesRegex(resolve.Refusal, "outside the deterministic"):
+                resolve.validate_resolution_scope(root, paths, ["server/routes/request.ts"])
+
+            for name in unrelated:
+                (root / name).unlink()
+            subprocess.run(["git", "add", "-f", "--", str(prompt.relative_to(root)),
+                            str(handoff.relative_to(root))], cwd=root, check=True)
+            staged = resolve.resolution_paths(runner, root, "HEAD")
+            self.assertEqual(sorted([prompt.relative_to(root).as_posix(),
+                                     handoff.relative_to(root).as_posix()]), staged)
+            with self.assertRaisesRegex(resolve.Refusal, "outside the deterministic"):
+                resolve.validate_resolution_scope(root, staged, ["server/routes/request.ts"])
 
     def test_selector_handles_zero_one_multiple_and_cancellation(self):
         with patch("builtins.print") as output:

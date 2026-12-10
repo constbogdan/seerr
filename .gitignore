@@ -49,6 +49,10 @@ config/logs/*.log.gz
 config/logs/*.json.gz
 config/logs/*-audit.json
 
+# Ephemeral upstream resolver review artifacts
+/.logs/upstream-resolution/pr-*/codex-prompt.md
+/.upstream-sync/resolution-handoff.json
+
 # anidb mapping file
 config/anime-list.xml
 
