@@ -191,7 +191,13 @@ is a proven descendant of the original candidate and its extension remains
 inside the authenticated review scope.
 
 If `downstream-main` moved, the resolver requires a later successful hosted
-outcome that explicitly binds the exact existing Draft to current main. It then
+outcome that explicitly binds the exact existing Draft to current main. A
+distinct newer episode may supply `waiting_on_existing_pr` evidence only after
+the resolver authenticates the original blocked Draft, its exact live head,
+recorded blocker identities, native ancestry and current upstream history. That
+newer observation proves the blocker; it never replaces the original episode's
+source-change evidence or expands its upstream target. Missing, stale, changed
+or ambiguous evidence is refused. It then
 reviews reconciliation separately:
 
 ```text

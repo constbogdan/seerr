@@ -1,5 +1,15 @@
 # Seerr downstream handoff
 
+## Managed Draft waiting-proof alignment
+
+The local resolver maintenance candidate accepts a newer hosted
+`waiting_on_existing_pr` observation as proof of the exact older blocked Draft
+after reauthenticating its live head, original context, ancestry and review
+scope. It retains the original episode as the resolution target. The newer
+episode is not integrated by that proof. PR readiness, publication and merge
+remain separate approvals; see the external integration status for the current
+candidate and runtime evidence.
+
 ## Current checkpoint
 
 Phase 6C implements the authenticated media-membership foundation, based on

@@ -49,6 +49,13 @@ be authenticated.
 
 ## Publication boundary
 
+Current-main reconciliation may authenticate a distinct newer episode's
+`waiting_on_existing_pr` outcome only as proof of the original blocked Draft.
+The original episode remains the source of the upstream target and attention
+scope; the newer episode remains separate. Live-head, ancestry, original
+blocked-context and review-scope checks remain mandatory, including a fresh
+evidence check before publication. This rule does not itself approve a merge.
+
 The resolver owns the authenticated merge commit and the handoff to prepare-pr.
 It binds any semantic test-filter handoff to the exact PR number, episode, branch,
 and source-controlled test targets. A malformed, stale, foreign, or weaker
