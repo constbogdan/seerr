@@ -9,6 +9,11 @@ import type {
   MediaResultsResponse,
   MediaWatchDataResponse,
 } from '@server/interfaces/api/mediaInterfaces';
+import libraryCollectionsLifecycle from '@server/lib/libraryCollectionsLifecycle';
+import {
+  getMediaMembership,
+  mediaMembershipQuery,
+} from '@server/lib/mediaMembership';
 import mediaRemoval, { MediaRemovalError } from '@server/lib/mediaRemoval';
 import { Permission } from '@server/lib/permissions';
 import { getSettings } from '@server/lib/settings';
@@ -17,8 +22,24 @@ import { isAuthenticated } from '@server/middleware/auth';
 import { Router } from 'express';
 import type { FindOneOptions } from 'typeorm';
 import { EntityNotFoundError, In, IsNull, Not } from 'typeorm';
+import { ZodError } from 'zod';
 
 const mediaRoutes = Router();
+
+mediaRoutes.get('/membership', async (req, res, next) => {
+  if (!req.user)
+    return next({ status: 401, message: 'Authentication required.' });
+  try {
+    const query = mediaMembershipQuery.parse(req.query);
+    return res.json(
+      await getMediaMembership(req.user.id, query, req.locale ?? 'en')
+    );
+  } catch (error) {
+    if (error instanceof ZodError)
+      return next({ status: 400, message: 'Invalid media membership query.' });
+    return next(error);
+  }
+});
 
 mediaRoutes.get('/', async (req, res, next) => {
   const mediaRepository = getRepository(Media);
@@ -116,6 +137,7 @@ mediaRoutes.post<
     }
 
     const is4k = String(req.body.is4k) === 'true';
+    const wasAvailable = media.status === MediaStatus.AVAILABLE;
 
     switch (req.params.status) {
       case 'available':
@@ -161,6 +183,11 @@ mediaRoutes.post<
     }
 
     await mediaRepository.save(media);
+    if (
+      media.mediaType === MediaType.MOVIE &&
+      wasAvailable !== (media.status === MediaStatus.AVAILABLE)
+    )
+      libraryCollectionsLifecycle.onAvailabilityCommitted(media.tmdbId);
 
     return res.status(200).json(media);
   }
@@ -182,6 +209,11 @@ mediaRoutes.delete(
         await mediaRepository.save(media);
       } else {
         await mediaRepository.remove(media);
+        if (
+          media.mediaType === MediaType.MOVIE &&
+          media.status === MediaStatus.AVAILABLE
+        )
+          libraryCollectionsLifecycle.onAvailabilityCommitted(media.tmdbId);
       }
 
       return res.status(204).send();

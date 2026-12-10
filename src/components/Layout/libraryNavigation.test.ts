@@ -24,7 +24,7 @@ const assertLibraryOrder = (source: string) => {
 };
 
 describe('Library navigation placement', () => {
-  it('places the admin-only Library and Collections destinations before Blocklist', () => {
+  it('places admin Library and authenticated Collections before Blocklist', () => {
     assertLibraryOrder(navigation);
     assert.match(
       navigation,
@@ -34,9 +34,14 @@ describe('Library navigation placement', () => {
       navigationPresentation,
       /library: \{[\s\S]*?icon: FolderOpenIcon,[\s\S]*?selectedIcon: FilledFolderOpenIcon,[\s\S]*?sidebarIcon: FilledFolderOpenIcon/
     );
-    assert.match(
-      navigation,
-      /id: 'collections',[\s\S]*?href: '\/collections',[\s\S]*?requiredPermission: Permission\.ADMIN/
+    assert.match(navigation, /id: 'collections',[\s\S]*?href: '\/collections'/);
+    const collectionsSection = navigation.match(
+      /id: 'collections',[\s\S]*?id: 'blocklist'/
+    )?.[0];
+    assert.ok(collectionsSection);
+    assert.doesNotMatch(
+      collectionsSection,
+      /requiredPermission: Permission\.ADMIN/
     );
   });
 });

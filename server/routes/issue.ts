@@ -1,4 +1,5 @@
 import { IssueStatus, IssueType } from '@server/constants/issue';
+import { MediaType } from '@server/constants/media';
 import { getRepository } from '@server/datasource';
 import Issue from '@server/entity/Issue';
 import IssueComment from '@server/entity/IssueComment';
@@ -10,11 +11,37 @@ import type {
 } from '@server/interfaces/api/issueInterfaces';
 import { createIssue } from '@server/lib/createIssue';
 import { Permission } from '@server/lib/permissions';
+import { submitSubtitleIssue } from '@server/lib/subtitleIssue';
+import {
+  getSubtitleIssueStatuses,
+  parseSubtitleIssueScopes,
+} from '@server/lib/subtitleIssueStatus';
 import logger from '@server/logger';
 import { isAuthenticated } from '@server/middleware/auth';
 import { Router } from 'express';
+import rateLimit from 'express-rate-limit';
 
 const issueRoutes = Router();
+
+// Read-only status projection; deliberately separate from the record-list route.
+// The CSRF-protected POST shape keeps a 50-scope batch out of URL query strings.
+issueRoutes.post(
+  '/subtitle-status',
+  isAuthenticated([Permission.MANAGE_ISSUES, Permission.CREATE_ISSUES], {
+    type: 'or',
+  }),
+  rateLimit({ windowMs: 60 * 1000, limit: 60 }),
+  async (req, res, next) => {
+    try {
+      const scopes = parseSubtitleIssueScopes(req.body);
+      return res
+        .status(200)
+        .json({ results: await getSubtitleIssueStatuses(scopes) });
+    } catch (error) {
+      return next(error);
+    }
+  }
+);
 
 issueRoutes.get<Record<string, string>, IssueResultsResponse>(
   '/',
@@ -100,7 +127,11 @@ issueRoutes.get<Record<string, string>, IssueResultsResponse>(
   }
 );
 
-issueRoutes.post<Record<string, string>, Issue, IssueRequestBody>(
+issueRoutes.post<
+  Record<string, string>,
+  Issue | { status: 'created' | 'already-reported' },
+  IssueRequestBody
+>(
   '/',
   isAuthenticated([Permission.MANAGE_ISSUES, Permission.CREATE_ISSUES], {
     type: 'or',
@@ -121,6 +152,46 @@ issueRoutes.post<Record<string, string>, Issue, IssueRequestBody>(
 
     if (!media) {
       return next({ status: 404, message: 'Media does not exist.' });
+    }
+
+    if (
+      req.body.idempotentSubtitle !== undefined &&
+      typeof req.body.idempotentSubtitle !== 'boolean'
+    ) {
+      return next({ status: 400, message: 'Invalid idempotentSubtitle flag.' });
+    }
+    if (req.body.idempotentSubtitle) {
+      const season = req.body.problemSeason ?? 0;
+      const episode = req.body.problemEpisode ?? 0;
+      const validCoordinate = (value: number) =>
+        Number.isSafeInteger(value) && value >= 0 && value <= 2147483647;
+      if (
+        req.body.issueType !== IssueType.SUBTITLES ||
+        req.body.userId !== undefined ||
+        !validCoordinate(season) ||
+        !validCoordinate(episode) ||
+        (media.mediaType === MediaType.MOVIE &&
+          (season !== 0 || episode !== 0)) ||
+        typeof req.body.message !== 'string' ||
+        !req.body.message.trim()
+      ) {
+        return next({
+          status: 400,
+          message: 'Invalid idempotent subtitle issue.',
+        });
+      }
+      try {
+        const result = await submitSubtitleIssue(
+          media,
+          req.user,
+          season,
+          episode,
+          req.body.message
+        );
+        return res.status(result.status === 'created' ? 201 : 200).json(result);
+      } catch (error) {
+        return next(error);
+      }
     }
 
     let createdBy = req.user;

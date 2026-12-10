@@ -6,23 +6,23 @@ import type {
 } from '@server/api/themoviedb/interfaces';
 import { FRESH_PAGE_SIZE } from '@server/constants/fresh';
 import dataSource from '@server/datasource';
-import FreshDiscovery from '@server/entity/FreshDiscovery';
 import Media from '@server/entity/Media';
 import { hasFreshContentFilters } from '@server/lib/fresh/contentFilters';
-import { freshSourceKey } from '@server/lib/fresh/engine';
 import {
   FRESH_FILTER_MAX_ITEMS,
   FreshFilterSnapshots,
   isFreshMetricSort,
   selectFreshSnapshotRows,
 } from '@server/lib/fresh/filterSnapshot';
+import { buildFreshPopulationQuery } from '@server/lib/fresh/population';
 import {
   freshPresentationKey,
-  resolveFreshPagePresentation,
+  resolveFreshPresentationOutcomes,
 } from '@server/lib/fresh/presentation';
 import freshService from '@server/lib/fresh/service';
 import type { FreshSort } from '@server/lib/fresh/types';
 import { getSettings } from '@server/lib/settings';
+import logger from '@server/logger';
 import { mapMovieResult, mapTvResult } from '@server/models/Search';
 import { Router } from 'express';
 
@@ -30,14 +30,23 @@ export const createFreshRoutes = ({
   database = dataSource,
   settings: readSettings = () => getSettings().fresh,
   status: readStatus = () => freshService.status(),
-  presentation: present = resolveFreshPagePresentation,
+  presentation: present = resolveFreshPresentationOutcomes,
   related: relatedMedia = Media.getRelatedMedia.bind(Media),
 } = {}) => {
   const freshRoutes = Router();
   const snapshots = new FreshFilterSnapshots();
   freshRoutes.get('/', async (req, res, next) => {
+    let stage = 'settings';
+    const category = req.query.category;
+    if (
+      category !== undefined &&
+      category !== 'animation' &&
+      category !== 'documentary'
+    )
+      return next({ status: 400, message: 'Invalid Fresh category.' });
     try {
       const settings = readSettings();
+      stage = 'status';
       const status = await readStatus();
       const page = Math.max(
         1,
@@ -52,34 +61,14 @@ export const createFreshRoutes = ({
           status,
         });
       const now = new Date();
-      const query = database
-        .getRepository(FreshDiscovery)
-        .createQueryBuilder('discovery')
-        .select('discovery.mediaType', 'mediaType')
-        .addSelect('discovery.tmdbId', 'tmdbId')
-        .addSelect('MAX(discovery.discoveredAt)', 'discoveredAt')
-        .addSelect('MIN(discovery.title)', 'title')
-        .where('discovery.sourceKey = :sourceKey', {
-          sourceKey: freshSourceKey(settings),
-        })
-        .andWhere(
-          'discovery.discoveredAt >= :cutoff AND discovery.discoveredAt <= :now',
-          {
-            cutoff: new Date(
-              now.getTime() - settings.freshVisibilityDays * 86400000
-            ),
-            now,
-          }
-        )
-        .andWhere(
-          'NOT EXISTS (SELECT 1 FROM blocklist blocked WHERE blocked."tmdbId" = discovery."tmdbId" AND blocked."mediaType" = discovery."mediaType")'
-        )
-        .groupBy('discovery.mediaType')
-        .addGroupBy('discovery.tmdbId');
-      if (req.query.mediaType === 'movie' || req.query.mediaType === 'tv')
-        query.andWhere('discovery.mediaType = :mediaType', {
-          mediaType: req.query.mediaType,
-        });
+      stage = 'population_count';
+      const query = buildFreshPopulationQuery(database, settings, now, {
+        mediaType:
+          req.query.mediaType === 'movie' || req.query.mediaType === 'tv'
+            ? req.query.mediaType
+            : undefined,
+        category: category as 'animation' | 'documentary' | undefined,
+      });
       const count = await database
         .createQueryBuilder()
         .select('COUNT(*)', 'count')
@@ -95,6 +84,7 @@ export const createFreshRoutes = ({
         hasFreshContentFilters(settings) || isFreshMetricSort(sort);
       if (requiresSnapshot && totalResults > FRESH_FILTER_MAX_ITEMS)
         throw new Error('fresh_filter_population_limit');
+      stage = 'population_query';
       const population = await query
         .orderBy('"discoveredAt"', sort === 'oldest' ? 'ASC' : 'DESC')
         .addOrderBy('discovery.mediaType', 'ASC')
@@ -110,6 +100,7 @@ export const createFreshRoutes = ({
       let rows = population;
       let snapshotPresentation;
       if (requiresSnapshot) {
+        stage = 'snapshot';
         if (population.length !== totalResults)
           throw new Error('fresh_filter_population_changed');
         const snapshot = await snapshots.evaluate(
@@ -126,14 +117,19 @@ export const createFreshRoutes = ({
         );
         snapshotPresentation = snapshot.presentations;
       }
+      stage = 'presentation_and_related';
       const [related, presentations] = await Promise.all([
         relatedMedia(
           req.user,
           rows.map(({ tmdbId, mediaType }) => ({ tmdbId, mediaType })),
           { includeActiveRequest: true }
         ),
-        snapshotPresentation ?? present(rows, req.locale ?? 'en'),
+        snapshotPresentation ??
+          present(rows, req.locale ?? 'en').then(
+            (outcome) => outcome.presentations
+          ),
       ]);
+      stage = 'response_mapping';
       const results = rows.map((item) => {
         const media = related.find(
           (value) =>
@@ -190,7 +186,23 @@ export const createFreshRoutes = ({
         results,
         status,
       });
-    } catch {
+    } catch (error) {
+      const code = error instanceof Error ? error.message : '';
+      logger.warn('Fresh request unavailable', {
+        label: 'Fresh',
+        stage,
+        reason: [
+          'fresh_filter_population_limit',
+          'fresh_filter_population_changed',
+          'fresh_filter_metadata_unavailable',
+          'fresh_filter_metadata_conflict',
+          'fresh_filter_metadata_budget',
+          'fresh_filter_evaluation_busy',
+        ].includes(code)
+          ? code
+          : 'unexpected',
+        errorType: error instanceof Error ? error.name : 'UnknownError',
+      });
       return next({ status: 503, message: 'Unable to retrieve Fresh media.' });
     }
   });

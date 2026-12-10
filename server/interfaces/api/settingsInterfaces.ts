@@ -25,6 +25,8 @@ export interface SettingsAboutResponse {
 }
 
 export interface PublicSettingsResponse {
+  nativeSubtitleIssueIdempotency?: boolean;
+  nativeSubtitleIssueStatus?: boolean;
   jellyfinHost?: string;
   jellyfinExternalHost?: string;
   jellyfinServerName?: string;

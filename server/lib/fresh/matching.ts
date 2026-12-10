@@ -4,7 +4,15 @@ import type {
   TmdbTvResult,
 } from '@server/api/themoviedb/interfaces';
 import type FreshWork from '@server/entity/FreshWork';
+import {
+  classifyFreshGenres,
+  type FreshClassification,
+} from '@server/lib/fresh/categories';
 import { normalizeFreshTitle } from '@server/lib/fresh/normalize';
+import {
+  parseTmdbCollectionMembership,
+  type TmdbCollectionMembershipObservation,
+} from '@server/lib/libraryCollectionMembership';
 
 export type FreshIdentityProvider = Pick<
   TheMovieDb,
@@ -16,7 +24,12 @@ export type FreshIdentityProvider = Pick<
   | 'getDiscoveryAliases'
 >;
 export type FreshMatch =
-  | { kind: 'resolved'; id: number; title: string }
+  | ({
+      kind: 'resolved';
+      id: number;
+      title: string;
+      collectionMembership?: TmdbCollectionMembershipObservation;
+    } & FreshClassification)
   | { kind: 'no_match' | 'ambiguous' | 'incomplete' };
 const SEARCH_PAGES = 3;
 const YEAR_SEARCHES = 4;
@@ -59,7 +72,22 @@ export const matchFreshIdentity = async (
       title.length > 300
     )
       throw new Error('invalid_identity');
-    return { kind: 'resolved', id, title };
+    return {
+      kind: 'resolved',
+      id,
+      title,
+      ...classifyFreshGenres(details.genres),
+      ...(work.mediaType === 'movie' &&
+      Object.prototype.hasOwnProperty.call(details, 'belongs_to_collection')
+        ? {
+            collectionMembership: parseTmdbCollectionMembership(
+              (details as { belongs_to_collection?: unknown })
+                .belongs_to_collection,
+              new Date()
+            ),
+          }
+        : {}),
+    };
   };
   if (work.externalTmdbId) return verify(work.externalTmdbId);
   if (work.externalImdbId || (work.mediaType === 'tv' && work.externalTvdbId)) {

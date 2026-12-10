@@ -28,6 +28,7 @@ export type LibrarySort =
   | 'lastActive'
   | 'size'
   | 'removed'
+  | 'removalDue'
   | 'watchedUsers';
 export type LibrarySortDirection = 'asc' | 'desc';
 export type LibraryScheduledFilter = 'any' | 'yes' | 'no';
@@ -211,9 +212,9 @@ export interface LibraryCollectionsResponse extends PaginatedResponse {
   results: LibraryCollectionItem[];
   status: LibraryCollectionHydrationState;
   stale: boolean;
-  discoveredCollections: number;
-  failedCollections: number;
-  refreshedAt: string | null;
+  discoveredCollections?: number;
+  failedCollections?: number;
+  refreshedAt?: string | null;
 }
 
 export type LibraryPresentationState = 'complete' | 'pending' | 'partial';

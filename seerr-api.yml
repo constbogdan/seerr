@@ -50,6 +50,16 @@ servers:
 
 components:
   responses:
+    WatchlistError:
+      description: Watchlist request failed; no membership conclusion is available.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              message: { type: string }
+              error: { type: string }
+              status: { type: integer }
     SubtitleReportError:
       description: Report rejected. No issue is created for rejected authentication, identity or policy checks.
       content:
@@ -530,6 +540,26 @@ components:
           { type: string, pattern: '^(physical|location):[^\s]+$' }
         thresholdGb: { type: integer, minimum: 1, default: 50 }
         enabled: { type: boolean }
+        rootMappings:
+          type: array
+          description: >
+            Explicit source-to-destination root choices for ambiguous Overflow
+            routes. Omitted entries continue to use unique automatic matching.
+          items:
+            type: object
+            additionalProperties: false
+            required: [sourceLocationId, destinationLocationId]
+            properties:
+              sourceLocationId:
+                {
+                  type: string,
+                  pattern: '^(radarr|sonarr):[0-9]+:root:[0-9]+$',
+                }
+              destinationLocationId:
+                {
+                  type: string,
+                  pattern: '^(radarr|sonarr):[0-9]+:root:[0-9]+$',
+                }
     OverflowSettings:
       type: object
       additionalProperties: false
@@ -564,6 +594,27 @@ components:
         routes:
           type: array
           items: { $ref: '#/components/schemas/OverflowRoute' }
+        seriesRootPreferences:
+          type: array
+          description: Explicit source root and preferred volume to destination root selections for Series Routing.
+          items:
+            type: object
+            additionalProperties: false
+            required:
+              [sourceLocationId, destinationVolumeId, destinationLocationId]
+            properties:
+              sourceLocationId:
+                {
+                  type: string,
+                  pattern: '^(radarr|sonarr):[0-9]+:root:[0-9]+$',
+                }
+              destinationVolumeId:
+                { type: string, pattern: '^(physical|location):[^\s]+$' }
+              destinationLocationId:
+                {
+                  type: string,
+                  pattern: '^(radarr|sonarr):[0-9]+:root:[0-9]+$',
+                }
     StorageLocation:
       type: object
       additionalProperties: false
@@ -853,9 +904,6 @@ components:
         - results
         - status
         - stale
-        - discoveredCollections
-        - failedCollections
-        - refreshedAt
       properties:
         pageInfo:
           type: object
@@ -1093,7 +1141,13 @@ components:
         - mediaType
       properties:
         tmdbId:
-          type: number
+          anyOf:
+            - type: integer
+              minimum: 1
+              maximum: 9007199254740991
+            - type: string
+              pattern: '^[0-9]+$'
+          description: Positive safe-integer TMDB identity; decimal strings are also accepted.
           example: 1
         mediaType:
           type: string
@@ -1159,6 +1213,140 @@ components:
           readOnly: true
         requestedBy:
           $ref: '#/components/schemas/User'
+    WatchlistListItem:
+      type: object
+      required: [id, tmdbId, mediaType, title, ratingKey]
+      properties:
+        id: { type: integer }
+        tmdbId:
+          type: integer
+          minimum: 1
+          maximum: 9007199254740991
+        mediaType:
+          type: string
+          enum: [movie, tv]
+        title: { type: string }
+        ratingKey: { type: string }
+        genreIds:
+          type: array
+          nullable: true
+          items: { type: integer }
+        overview: { type: string, nullable: true }
+        voteAverage: { type: number, nullable: true, minimum: 0, maximum: 10 }
+        voteCount: { type: integer, nullable: true, minimum: 0 }
+        media:
+          oneOf:
+            - $ref: '#/components/schemas/MediaInfo'
+            - type: object
+              nullable: true
+              enum: [null]
+        createdAt:
+          type: string
+          format: date-time
+          description: Original local membership date; absent for remote Plex entries.
+        updatedAt:
+          type: string
+          format: date-time
+        requestedBy:
+          $ref: '#/components/schemas/LibraryUser'
+        watchState:
+          type: string
+          enum: [watched, not_watched, unknown]
+        lastPlayedAt:
+          type: string
+          format: date-time
+        watchStateSyncedAt:
+          type: string
+          format: date-time
+        artwork:
+          $ref: '#/components/schemas/WatchlistArtwork'
+    WatchlistArtwork:
+      type: object
+      nullable: true
+      additionalProperties: false
+      required: [posterPath, backdropPath]
+      description: Public TMDB image paths and optional catalog dates from the same lookup. Present only with includeArtwork=true on local lists; null when metadata fails or times out. The entry's title remains usable.
+      properties:
+        posterPath: { type: string, nullable: true }
+        backdropPath: { type: string, nullable: true }
+        releaseDate:
+          type: string
+          format: date
+          nullable: true
+          description: Movie release date; null when unknown or invalid. Omitted for series.
+        firstAirDate:
+          type: string
+          format: date
+          nullable: true
+          description: Series first-air date; null when unknown or invalid. Omitted for movies.
+    WatchlistResponse:
+      type: object
+      required:
+        [
+          page,
+          totalPages,
+          totalResults,
+          results,
+          source,
+          supportsPresentation,
+          supportsWatchState,
+          supportsLibraryStatus,
+          hasUnclassifiedItems,
+        ]
+      properties:
+        page: { type: number }
+        totalPages: { type: number }
+        totalResults: { type: number }
+        source:
+          type: string
+          enum: [local, plex]
+        supportsPresentation: { type: boolean }
+        supportsWatchState: { type: boolean }
+        supportsLibraryStatus: { type: boolean }
+        hasUnclassifiedItems: { type: boolean }
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/WatchlistListItem'
+    MediaMembershipResponse:
+      type: object
+      additionalProperties: false
+      required: [results]
+      properties:
+        results:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: object
+            additionalProperties: false
+            required: [mediaType, tmdbId, membership]
+            properties:
+              mediaType:
+                type: string
+                enum: [movie, tv]
+              tmdbId:
+                type: integer
+                minimum: 1
+                maximum: 9007199254740991
+              membership:
+                type: object
+                additionalProperties: false
+                properties:
+                  watchlist: { type: string, enum: [member, absent, unknown] }
+                  fresh: { type: string, enum: [member, absent, unknown] }
+                  leavingSoon: { type: string, enum: [member, absent, unknown] }
+                  collections:
+                    type: object
+                    additionalProperties: false
+                    required: [state]
+                    properties:
+                      state: { type: string, enum: [member, absent, unknown] }
+                      collectionIds:
+                        type: array
+                        minItems: 1
+                        maxItems: 1
+                        items: { type: integer, minimum: 1 }
     WatchlistHistoryOccurrence:
       type: object
       required: [id, mediaType, tmdbId, state, startedAt]
@@ -1969,7 +2157,15 @@ components:
         - initialized
         - plexClientIdentifier
         - freshEnabled
+        - nativeSubtitleIssueIdempotency
+        - nativeSubtitleIssueStatus
       properties:
+        nativeSubtitleIssueIdempotency:
+          type: boolean
+          description: Existing POST /issue supports opt-in atomic subtitle deduplication
+        nativeSubtitleIssueStatus:
+          type: boolean
+          description: POST /issue/subtitle-status supports privacy-safe exact and aggregate subtitle status batches (up to 50 scopes)
         initialized:
           type: boolean
           example: false
@@ -1982,6 +2178,33 @@ components:
           type: boolean
           description: Whether the optional Fresh discovery source is enabled
           example: false
+    MovieCollectionMembership:
+      description: A confirmed TMDB collection, confirmed standalone movie, or unresolved membership.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [kind, collectionId]
+          properties:
+            kind: { type: string, enum: [collection] }
+            collectionId: { type: integer, minimum: 1 }
+        - type: object
+          additionalProperties: false
+          required: [kind]
+          properties:
+            kind: { type: string, enum: [standalone] }
+        - type: object
+          additionalProperties: false
+          required: [kind]
+          properties:
+            kind: { type: string, enum: [unresolved] }
+    MovieRecommendationWithCollectionMembership:
+      allOf:
+        - $ref: '#/components/schemas/MovieResult'
+        - type: object
+          required: [collectionMembership]
+          properties:
+            collectionMembership:
+              $ref: '#/components/schemas/MovieCollectionMembership'
     MovieResult:
       type: object
       required:
@@ -2272,6 +2495,9 @@ components:
     MovieDetails:
       type: object
       properties:
+        onUserWatchlist:
+          type: boolean
+          description: Exact authenticated-user local Watchlist membership, independent of the optional Media relation.
         id:
           type: number
           example: 123
@@ -2461,6 +2687,9 @@ components:
     TvDetails:
       type: object
       properties:
+        onUserWatchlist:
+          type: boolean
+          description: Exact authenticated-user local Watchlist membership, independent of the optional Media relation.
         id:
           type: number
           example: 123
@@ -3461,6 +3690,36 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/MovieResult'
+        availableMovies: { type: integer, minimum: 0, nullable: true }
+        totalMovies: { type: integer, minimum: 0, nullable: true }
+        countStatus:
+          type: string
+          enum: [pending, complete, partial, unavailable]
+        countStale: { type: boolean }
+        countRefreshedAt: { type: string, format: date-time, nullable: true }
+        similarCollections:
+          $ref: '#/components/schemas/SimilarCollectionsRead'
+    SimilarCollectionsRead:
+      type: object
+      required:
+        - relatedCollectionIds
+        - completedSeedCount
+        - incompleteSeedCount
+        - discoveryActive
+      properties:
+        relatedCollectionIds:
+          type: array
+          items:
+            type: integer
+            minimum: 1
+        completedSeedCount:
+          type: integer
+          minimum: 0
+        incompleteSeedCount:
+          type: integer
+          minimum: 0
+        discoveryActive:
+          type: boolean
     SonarrSeries:
       type: object
       properties:
@@ -6940,7 +7199,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/Watchlist'
         '400':
-          description: Invalid TMDB identity or media type
+          $ref: '#/components/responses/WatchlistError'
+        '409':
+          $ref: '#/components/responses/WatchlistError'
   /watchlist/history:
     get:
       summary: Get durable Watchlist intent history
@@ -7000,12 +7261,14 @@ paths:
           description: Succesfully removed watchlist item
         '400':
           description: Invalid TMDB identifier or media type
+        '404':
+          $ref: '#/components/responses/WatchlistError'
   /user/{userId}/watchlist:
     get:
       summary: Get the canonical watchlist for a specific user
       description: |
         Retrieves the user's Plex Watchlist when Plex identity is configured,
-        otherwise their local Seerr Watchlist.
+        otherwise their local Seerr Watchlist. Another user's list requires WATCHLIST_VIEW.
       tags:
         - users
         - watchlist
@@ -7021,6 +7284,33 @@ paths:
             type: number
             example: 1
             default: 1
+        - in: query
+          name: category
+          description: Local categories. Movies and Series exclude Animation and Documentary; both specialized categories are cross-media and may overlap. All includes unclassified items. Ignored for Plex.
+          schema:
+            type: string
+            default: all
+            enum: [all, movies, series, animation, documentary]
+        - in: query
+          name: mediaType
+          description: Optional independent local media-type constraint. Unsupported for Plex Watchlists.
+          schema:
+            type: string
+            enum: [movie, tv]
+        - in: query
+          name: genre
+          description: Optional comma-separated TMDb genre IDs. All selected genres must match (AND). At most 32 IDs; duplicates are normalized. Unsupported for Plex Watchlists.
+          allowReserved: true
+          schema:
+            type: string
+            pattern: '^[1-9][0-9]*(,[1-9][0-9]*){0,31}$'
+        - in: query
+          name: sort
+          description: Local ordering, ignored for Plex.
+          schema:
+            type: string
+            default: added_desc
+            enum: [added_desc, added_asc, title_asc, title_desc]
         - in: query
           name: watched
           description: Local Jellyfin-backed Watchlist completion filter. Unsupported for Plex Watchlists.
@@ -7042,62 +7332,23 @@ paths:
               - absent
               - active
               - archived
+        - in: query
+          name: includeArtwork
+          description: Opt-in bounded public artwork enrichment for local lists. Disabled by default; ignored for Plex. Lookup failures keep the saved row with artwork=null.
+          schema:
+            type: boolean
+            default: false
       responses:
         '200':
           description: Watchlist data returned
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  page:
-                    type: number
-                  totalPages:
-                    type: number
-                  totalResults:
-                    type: number
-                  source:
-                    type: string
-                    enum:
-                      - local
-                      - plex
-                  supportsPresentation:
-                    type: boolean
-                  supportsWatchState:
-                    type: boolean
-                  supportsLibraryStatus:
-                    type: boolean
-                  hasUnclassifiedItems:
-                    type: boolean
-                  results:
-                    type: array
-                    items:
-                      type: object
-                      properties:
-                        tmdbId:
-                          type: number
-                          example: 1
-                        ratingKey:
-                          type: string
-                        mediaType:
-                          type: string
-                          enum:
-                            - movie
-                            - tv
-                        title:
-                          type: string
-                        watchState:
-                          type: string
-                          enum:
-                            - watched
-                            - not_watched
-                            - unknown
-                        lastPlayedAt:
-                          type: string
-                          format: date-time
-                        watchStateSyncedAt:
-                          type: string
-                          format: date-time
+                $ref: '#/components/schemas/WatchlistResponse'
+        '400':
+          $ref: '#/components/responses/WatchlistError'
+        '403':
+          $ref: '#/components/responses/WatchlistError'
   /user/{userId}/settings/main:
     get:
       summary: Get general settings for a user
@@ -7725,7 +7976,7 @@ paths:
   /library/collections:
     get:
       summary: Browse TMDB collections represented in the current Library
-      description: Discovers confirmed collection identities from current Library Movies, then returns a bounded cached collection projection with strict availability counts.
+      description: Authenticated readers receive the bounded catalogue and availability counts. Administrator-only discovery diagnostics are omitted for ordinary users. Management routes remain restricted.
       tags: [library]
       parameters:
         - in: query
@@ -7756,7 +8007,6 @@ paths:
             application/json:
               schema:
                 { $ref: '#/components/schemas/LibraryCollectionsResponse' }
-        '403': { description: Administrator permission required }
   /library/user-availability:
     get:
       summary: Get Library filter-user availability
@@ -8004,12 +8254,21 @@ paths:
         '409': { description: Schedule has active execution ownership }
   /leaving-soon:
     get:
-      summary: Get active scheduled removals
+      summary: Get current scheduled removals ordered by earliest removal due date
+      description: >-
+        Returns 20-item pages after filtering by media type and ordering each
+        canonical item by its earliest active or deferred schedule's current
+        stored removeAt ascending, then canonical media ID ascending. A deferred
+        schedule's removeAt may be its retry time, not the original removal date.
+        Existing callers default to all media types.
       tags: [library]
       parameters:
         - in: query
           name: page
           schema: { type: integer, minimum: 1, default: 1 }
+        - in: query
+          name: mediaType
+          schema: { type: string, enum: [all, movie, series], default: all }
       responses:
         '200':
           description: User-safe paginated Leaving Soon projection
@@ -8018,6 +8277,7 @@ paths:
               schema:
                 { $ref: '#/components/schemas/LeavingSoonResultsResponse' }
         '403': { description: Authentication required }
+        '400': { description: Invalid page or media type }
   /leaving-soon/presentation-status/{batchId}:
     get:
       summary: Get presentation status for the requesting user's Leaving Soon batch
@@ -8242,6 +8502,12 @@ paths:
       tags:
         - search
       parameters:
+        - in: query
+          name: category
+          description: Persisted cross-media classification, intersected with mediaType. Unknown classifications are excluded. Omit for existing media-type behavior.
+          schema:
+            type: string
+            enum: [animation, documentary]
         - in: query
           name: page
           schema:
@@ -9443,7 +9709,7 @@ paths:
             default: 1
         - in: query
           name: category
-          description: Local Watchlist category. Ignored for Plex Watchlists.
+          description: Local categories. Movies and Series exclude Animation and Documentary; both specialized categories are cross-media and may overlap. All includes unclassified items. Ignored for Plex Watchlists.
           schema:
             type: string
             default: all
@@ -9452,6 +9718,20 @@ paths:
               - movies
               - series
               - animation
+              - documentary
+        - in: query
+          name: mediaType
+          description: Optional independent local media-type constraint. Unsupported for Plex Watchlists.
+          schema:
+            type: string
+            enum: [movie, tv]
+        - in: query
+          name: genre
+          description: Optional comma-separated TMDb genre IDs. All selected genres must match (AND). At most 32 IDs; duplicates are normalized. Unsupported for Plex Watchlists.
+          allowReserved: true
+          schema:
+            type: string
+            pattern: '^[1-9][0-9]*(,[1-9][0-9]*){0,31}$'
         - in: query
           name: sort
           description: Local Watchlist ordering. Ignored for Plex Watchlists.
@@ -9495,71 +9775,23 @@ paths:
                   - all
               - type: string
                 pattern: '^[1-9][0-9]*$'
+        - in: query
+          name: includeArtwork
+          description: Opt-in bounded public artwork enrichment for local lists. Disabled by default; ignored for Plex. Lookup failures keep the saved row with artwork=null.
+          schema:
+            type: boolean
+            default: false
       responses:
         '200':
           description: Watchlist data returned
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  page:
-                    type: number
-                  totalPages:
-                    type: number
-                  totalResults:
-                    type: number
-                  source:
-                    type: string
-                    enum:
-                      - local
-                      - plex
-                  supportsPresentation:
-                    type: boolean
-                  supportsWatchState:
-                    type: boolean
-                  supportsLibraryStatus:
-                    type: boolean
-                  hasUnclassifiedItems:
-                    type: boolean
-                  results:
-                    type: array
-                    items:
-                      type: object
-                      properties:
-                        tmdbId:
-                          type: number
-                          example: 1
-                        ratingKey:
-                          type: string
-                        mediaType:
-                          type: string
-                          enum:
-                            - movie
-                            - tv
-                        title:
-                          type: string
-                        watchState:
-                          type: string
-                          enum:
-                            - watched
-                            - not_watched
-                            - unknown
-                        lastPlayedAt:
-                          type: string
-                          format: date-time
-                        watchStateSyncedAt:
-                          type: string
-                          format: date-time
-                        requestedBy:
-                          type: object
-                          properties:
-                            id:
-                              type: integer
-                            displayName:
-                              type: string
-                            avatar:
-                              type: string
+                $ref: '#/components/schemas/WatchlistResponse'
+        '400':
+          $ref: '#/components/responses/WatchlistError'
+        '403':
+          $ref: '#/components/responses/WatchlistError'
   /request:
     get:
       summary: Get all requests
@@ -9946,6 +10178,10 @@ paths:
           schema:
             type: string
             example: en
+        - in: query
+          name: includeCollectionIds
+          description: Opt in to bounded, best-effort TMDB movie collection membership enrichment. Omitted or false preserves the original response shape.
+          schema: { type: boolean, default: false }
       responses:
         '200':
           description: List of movies
@@ -9966,7 +10202,10 @@ paths:
                   results:
                     type: array
                     items:
-                      $ref: '#/components/schemas/MovieResult'
+                      description: Without enrichment, MovieResult. With enrichment, every result includes collectionMembership.
+                      anyOf:
+                        - $ref: '#/components/schemas/MovieResult'
+                        - $ref: '#/components/schemas/MovieRecommendationWithCollectionMembership'
   /movie/{movieId}/similar:
     get:
       summary: Get similar movies
@@ -10354,6 +10593,46 @@ paths:
                       $ref: '#/components/schemas/CreditCrew'
                   id:
                     type: number
+  /media/membership:
+    get:
+      summary: Read selected media membership dimensions for typed TMDB identities
+      description: |
+        Accepts 1-100 supplied identities before deduplication and retains first-occurrence order.
+        Types is required; only requested dimensions are returned. Watchlist is scoped to the
+        authenticated user. Fresh and Leaving Soon use their default global eligibility;
+        Collections uses persisted known movie relationships, including stale last-known evidence.
+        Missing collection evidence is unknown, while TV Collections is absent. No availability,
+        playback, acquisition, quality or administrator diagnostics are returned. An evaluation
+        failure is never reported as confirmed absence.
+      tags: [media]
+      parameters:
+        - in: query
+          name: items
+          required: true
+          description: Comma-separated movie or tv identities with positive safe-integer decimal TMDB IDs, without whitespace or leading zeroes.
+          example: movie:123,tv:456
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 2300
+            pattern: '^(movie|tv):[1-9][0-9]{0,15}(,(movie|tv):[1-9][0-9]{0,15}){0,99}$'
+        - in: query
+          name: types
+          required: true
+          description: Nonempty comma-separated unique membership dimensions.
+          example: watchlist,fresh,leavingSoon,collections
+          schema:
+            type: string
+            pattern: '^(watchlist|fresh|leavingSoon|collections)(,(watchlist|fresh|leavingSoon|collections)){0,3}$'
+      responses:
+        '200':
+          description: Exactly one result per distinct requested identity with only selected dimensions
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MediaMembershipResponse' }
+        '400': { $ref: '#/components/responses/WatchlistError' }
+        '403': { $ref: '#/components/responses/WatchlistError' }
+        '500': { $ref: '#/components/responses/WatchlistError' }
   /media:
     get:
       summary: Get media
@@ -10567,6 +10846,68 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Collection'
+  /collection/{collectionId}/similar:
+    get:
+      summary: Read persisted Similar Collections state
+      description: Returns persisted relationships and discovery progress without fetching collection metadata or starting discovery. Requires the global cookie or API-key authentication.
+      tags:
+        - collection
+      parameters:
+        - in: path
+          name: collectionId
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        '200':
+          description: Persisted state; an unvisited collection has an empty state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimilarCollectionsRead'
+        '400':
+          description: Invalid collection ID
+        '403':
+          description: Authentication required
+        '500':
+          description: Unable to read Similar Collections persistence
+    post:
+      summary: Start up to three distinct page-one Similar Collections seed passes
+      description: A duplicate active or most recent visitToken does not restart discovery; work continues asynchronously. Each eligible seed is attempted at most once per visit, and an incomplete seed can be retried after backoff on a later visit.
+      tags:
+        - collection
+      parameters:
+        - in: path
+          name: collectionId
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - visitToken
+              properties:
+                visitToken:
+                  type: string
+                  format: uuid
+      responses:
+        '202':
+          description: Discovery was started or already claimed
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - started
+                properties:
+                  started:
+                    type: boolean
   /service/radarr:
     get:
       summary: Get non-sensitive Radarr server list
@@ -10883,7 +11224,13 @@ paths:
     post:
       summary: Create new issue
       description: |
-        Creates a new issue
+        Creates a new issue. Set idempotentSubtitle=true only for a subtitle
+        issue submitted as the current authenticated user. In that mode, the
+        server atomically matches an existing open subtitle issue by mediaId,
+        problemSeason and problemEpisode (omitted coordinates mean 0). It
+        returns 201 {status: created} or 200 {status: already-reported},
+        without exposing another reporter's issue. Ordinary callers retain
+        the existing 201 Issue response and duplicate behavior.
       tags:
         - issue
       requestBody:
@@ -10898,17 +11245,129 @@ paths:
                 message:
                   type: string
                 mediaId:
-                  type: number
+                  type: integer
+                problemSeason:
+                  type: integer
+                  minimum: 0
+                problemEpisode:
+                  type: integer
+                  minimum: 0
+                idempotentSubtitle:
+                  type: boolean
+                  default: false
                 userId:
                   type: number
                   nullable: true
       responses:
-        '201':
-          description: Succesfully created the issue
+        '200':
+          description: Existing open subtitle issue for the same scope (opt-in mode only)
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Issue'
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [already-reported]
+        '201':
+          description: Created issue (ordinary mode) or created subtitle report (opt-in mode)
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Issue'
+                  - type: object
+                    required: [status]
+                    properties:
+                      status:
+                        type: string
+                        enum: [created]
+
+  /issue/subtitle-status:
+    post:
+      summary: Read exact and aggregate subtitle issue status for up to 50 scopes
+      description: |
+        Requires an authenticated Seerr user with CREATE_ISSUES or MANAGE_ISSUES.
+        This read-only, CSRF-protected POST returns status across all reporters,
+        but never returns issue records or reporter details. Duplicate scopes are
+        returned once in first-occurrence order. The entire batch is rejected
+        if any scope is invalid or references unknown media. No caching is used.
+        exactStatus is the only preflight signal for native subtitle reporting;
+        POST /issue with idempotentSubtitle remains the atomic authority.
+      tags:
+        - issue
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [scopes]
+              additionalProperties: false
+              properties:
+                scopes:
+                  type: array
+                  minItems: 1
+                  maxItems: 50
+                  items:
+                    type: object
+                    required: [mediaId, problemSeason, problemEpisode]
+                    additionalProperties: false
+                    properties:
+                      mediaId:
+                        type: integer
+                        minimum: 1
+                        maximum: 2147483647
+                      problemSeason:
+                        type: integer
+                        minimum: 0
+                        maximum: 2147483647
+                      problemEpisode:
+                        type: integer
+                        minimum: 0
+                        maximum: 2147483647
+      responses:
+        '200':
+          description: One privacy-safe status result per distinct requested scope
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [results]
+                properties:
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                        [
+                          mediaId,
+                          problemSeason,
+                          problemEpisode,
+                          exactStatus,
+                          aggregateStatus,
+                        ]
+                      properties:
+                        mediaId:
+                          type: integer
+                        problemSeason:
+                          type: integer
+                        problemEpisode:
+                          type: integer
+                        exactStatus:
+                          type: string
+                          enum: [none, open, resolved]
+                        aggregateStatus:
+                          type: string
+                          enum: [none, open, resolved]
+        '400':
+          description: Invalid batch or scope (including movie coordinates other than 0/0)
+        '403':
+          description: Missing session or required issue permission
+        '404':
+          description: At least one requested Seerr Media ID does not exist
+        '429':
+          description: Status-read rate limit exceeded (60 requests per minute per client IP)
 
   /issue/count:
     get:

@@ -108,7 +108,6 @@ export const navigationDestinationRules: NavigationDestinationRule[] = [
     href: '/collections',
     messagesKey: 'collections',
     activeRegExp: /^\/collections(?:\/|$)|^\/collection(?:\/|$)/,
-    requiredPermission: Permission.ADMIN,
   },
   {
     id: 'blocklist',

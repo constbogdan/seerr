@@ -20,7 +20,29 @@ export interface WatchlistPreferences {
   sort: WatchlistSort;
   watched: WatchlistWatchedFilter;
   libraryStatus: WatchlistLibraryStatusFilter;
+  genre?: string;
 }
+
+export const normalizeWatchlistGenre = (value?: string): string | undefined => {
+  if (!value || !/^[1-9]\d*(,[1-9]\d*)*$/.test(value)) return undefined;
+  const ids = value.split(',').map(Number);
+  if (ids.length > 32 || ids.some((id) => !Number.isSafeInteger(id)))
+    return undefined;
+  return [...new Set(ids)].sort((a, b) => a - b).join(',');
+};
+
+export const isVerifiedLocalWatchlistSource = (
+  verified: {
+    endpoint: string;
+    owner: string;
+    source: 'local' | 'plex';
+  } | null,
+  endpoint: string | null,
+  owner: string
+): boolean =>
+  verified?.endpoint === endpoint &&
+  verified.owner === owner &&
+  verified.source === 'local';
 
 export const defaultWatchlistPreferences: WatchlistPreferences = {
   owner: 'me',
@@ -64,6 +86,9 @@ export const readWatchlistPreferences = (
       )
         ? (parsed.libraryStatus as WatchlistLibraryStatusFilter)
         : defaultWatchlistPreferences.libraryStatus,
+      ...(normalizeWatchlistGenre(parsed.genre) && {
+        genre: normalizeWatchlistGenre(parsed.genre),
+      }),
     };
   } catch {
     return defaultWatchlistPreferences;
@@ -76,6 +101,7 @@ export const resolveWatchlistPreferences = ({
   querySort,
   queryWatched,
   queryLibraryStatus,
+  queryGenre,
   stored,
 }: {
   queryCategory?: string;
@@ -83,6 +109,7 @@ export const resolveWatchlistPreferences = ({
   querySort?: string;
   queryWatched?: string;
   queryLibraryStatus?: string;
+  queryGenre?: string;
   stored: WatchlistPreferences;
 }): WatchlistPreferences => ({
   owner:
@@ -107,6 +134,9 @@ export const resolveWatchlistPreferences = ({
   )
     ? (queryLibraryStatus as WatchlistLibraryStatusFilter)
     : stored.libraryStatus,
+  ...((normalizeWatchlistGenre(queryGenre) ?? stored.genre) && {
+    genre: normalizeWatchlistGenre(queryGenre) ?? stored.genre,
+  }),
 });
 
 export const resolveEligibleWatchlistOwner = (

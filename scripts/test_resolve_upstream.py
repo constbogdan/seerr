@@ -159,8 +159,11 @@ class FakeRunner:
             return resolve.Result("f" * 40 + "\n", "", 0)
         if args[:3] == ["git", "show", CANDIDATE + ":.upstream-sync/blocked-context.json"]:
             context = {"schemaVersion": 1, "upstream": UPSTREAM, "downstream": DOWNSTREAM,
+                       "mergeBase": "9" * 40,
                        "policyVersion": 1, "conflicts": ["server/lib/downloadtracker.ts"]}
             return resolve.Result(json.dumps(context), "", 0)
+        if args == ["git", "rev-parse", "FETCH_HEAD"]:
+            return resolve.Result(CANDIDATE + "\n", "", 0)
         if args[:3] == ["git", "rev-parse", "HEAD"]:
             return resolve.Result(CANDIDATE + "\n", "", 0)
         if args[:2] == ["git", "cat-file"]:
@@ -705,6 +708,127 @@ class ResolveUpstreamTests(unittest.TestCase):
                 runner, self.root(), runner.pr(), runner.observation(), current_main
             )
 
+    def waiting_runner(self, **changes):
+        _, current_main, evidence = self.current_reuse_runner()
+        for key in ("existing_pr_number", "existing_pr_branch", "existing_pr_head_sha"):
+            evidence.pop(key)
+        evidence.update(
+            outcome="waiting_on_existing_pr", episode_id="d" * 64, incoming_count=103,
+            blocking_pr_number=33, blocking_pr_branch=BRANCH,
+            blocking_pr_head_sha=CANDIDATE, blocking_upstream_sha=UPSTREAM,
+            blocking_downstream_sha=DOWNSTREAM,
+        )
+        evidence.update(changes)
+        runner, _, _ = self.current_reuse_runner(artifacts={900: evidence})
+        runner.main_sha = current_main
+        runner.compare_map[f"{DOWNSTREAM}...{current_main}"] = "ahead"
+        runner.compare_map[f"{UPSTREAM}...{evidence['upstream_sha']}"] = "ahead"
+        return runner, current_main, evidence
+
+    def test_newer_waiting_observation_authenticates_original_blocked_episode(self):
+        runner, current_main, evidence = self.waiting_runner()
+        original = runner.durable_evidence()
+        result = resolve.classify_dependencies(
+            runner, self.root(), [resolve.Candidate(runner.pr(), original, {})]
+        )[0]
+        self.assertEqual("Ready for protected-branch reconciliation", result.state)
+        self.assertEqual(current_main, result.current_main)
+        self.assertEqual(evidence, result.current_observation)
+        self.assertEqual(EPISODE, result.observation["episode_id"])
+        self.assertEqual(UPSTREAM, result.observation["upstream_sha"])
+        self.assertNotEqual(original["episode_id"], evidence["episode_id"])
+        self.assertFalse(any(call[:2] in (["git", "switch"], ["git", "merge"],
+                                         ["git", "push"], ["gh", "pr"])
+                             for call in runner.calls))
+
+    def test_waiting_proof_rejects_changed_blocker_and_original_marker(self):
+        for key, wrong in (("blocking_pr_number", 34), ("blocking_pr_head_sha", "1" * 40),
+                           ("blocking_pr_branch", BRANCH + "-other"),
+                           ("blocking_upstream_sha", "2" * 40),
+                           ("blocking_downstream_sha", "3" * 40),
+                           ("downstream_repo", "other/seerr"), ("downstream_sha", "4" * 40)):
+            with self.subTest(key=key):
+                runner, current_main, _ = self.waiting_runner(**{key: wrong})
+                with self.assertRaises(resolve.Refusal):
+                    resolve.load_current_reuse_observation(
+                        runner, self.root(), runner.pr(), runner.observation(), current_main
+                    )
+        runner, current_main, _ = self.waiting_runner()
+        pr = runner.pr()
+        pr["body"] = pr["body"].replace(EPISODE, "1" * 64)
+        with self.assertRaises(resolve.Refusal):
+            resolve.load_current_reuse_observation(runner, self.root(), pr, runner.observation(), current_main)
+
+    def test_waiting_proof_rejects_foreign_or_non_draft_pr(self):
+        for mutate in (lambda pr: pr.update(number=34), lambda pr: pr.update(draft=False),
+                       lambda pr: pr["head"]["repo"].update(full_name="other/seerr"),
+                       lambda pr: pr["base"].update(ref="other")):
+            runner, current_main, _ = self.waiting_runner()
+            pr = runner.pr()
+            mutate(pr)
+            with self.assertRaises(resolve.Refusal):
+                resolve.load_current_reuse_observation(runner, self.root(), pr, runner.observation(), current_main)
+
+    def test_waiting_proof_rejects_rewrite_and_nonancestral_inputs(self):
+        for failure in ("upstream_rewritten", "old_upstream", "old_downstream"):
+            with self.subTest(failure=failure):
+                runner, current_main, evidence = self.waiting_runner()
+                if failure == "upstream_rewritten":
+                    runner.upstream_rewritten = True
+                else:
+                    pair = (f"{UPSTREAM}...{evidence['upstream_sha']}" if failure == "old_upstream"
+                            else f"{DOWNSTREAM}...{current_main}")
+                    runner.compare_map[pair] = "diverged"
+                with self.assertRaises(resolve.Refusal):
+                    resolve.load_current_reuse_observation(
+                        runner, self.root(), runner.pr(), runner.observation(), current_main
+                    )
+
+    def test_waiting_proof_rejects_context_tree_parent_and_fetch_head_mismatch(self):
+        command = ["git", "show", CANDIDATE + ":.upstream-sync/blocked-context.json"]
+        context = {"schemaVersion": 1, "upstream": UPSTREAM, "downstream": DOWNSTREAM,
+                   "mergeBase": "9" * 40, "policyVersion": 1,
+                   "conflicts": ["server/lib/downloadtracker.ts"]}
+        for args, replacement in ((command, "{}"),
+                                  (command, json.dumps(dict(context, mergeBase="1" * 40))),
+                                  (command, json.dumps(dict(context, conflicts=["server/lib/other.ts"]))),
+                                  (["git", "rev-parse", CANDIDATE + "^{tree}"], "1" * 40),
+                                  (["git", "show", "-s", "--format=%P", CANDIDATE], "1" * 40),
+                                  (["git", "rev-parse", "FETCH_HEAD"], "1" * 40)):
+            with self.subTest(args=args):
+                runner, current_main, _ = self.waiting_runner()
+                original_result = runner._result
+                def changed(command):
+                    return resolve.Result(replacement, "", 0) if command == args else original_result(command)
+                with patch.object(runner, "_result", side_effect=changed):
+                    with self.assertRaises(resolve.Refusal):
+                        resolve.load_current_reuse_observation(
+                            runner, self.root(), runner.pr(), runner.observation(), current_main
+                        )
+
+    def test_waiting_proof_rejects_stale_runs_and_ambiguous_evidence(self):
+        _, current_main, evidence = self.waiting_runner()
+        run = {"id": 900, "run_attempt": 1, "head_sha": current_main,
+               "head_branch": resolve.BASE_BRANCH, "path": resolve.UPSTREAM_WORKFLOW_PATH,
+               "conclusion": "success", "event": "schedule"}
+        for key, wrong in (("head_sha", DOWNSTREAM), ("head_branch", "other"),
+                           ("path", ".github/workflows/other.yml"), ("conclusion", "failure"),
+                           ("event", "pull_request"), ("run_attempt", 2)):
+            with self.subTest(key=key):
+                runner, _, _ = self.current_reuse_runner(artifacts={900: evidence}, runs=[dict(run, **{key: wrong})])
+                with self.assertRaises(resolve.Refusal):
+                    resolve.load_current_reuse_observation(
+                        runner, self.root(), runner.pr(), runner.observation(), current_main
+                    )
+        runner, _, evidence = self.waiting_runner()
+        conflicting = dict(evidence, run_id="901", episode_id="1" * 64)
+        ambiguous, _, _ = self.current_reuse_runner(artifacts={900: evidence, 901: conflicting})
+        ambiguous.compare_map = runner.compare_map
+        with self.assertRaisesRegex(resolve.Refusal, "disagree"):
+            resolve.load_current_reuse_observation(
+                ambiguous, self.root(), ambiguous.pr(), ambiguous.observation(), current_main
+            )
+
     def test_fresh_reuse_binding_mismatch_and_ambiguity_refuse(self):
         runner, current_main, evidence = self.current_reuse_runner()
         wrong = dict(evidence, existing_pr_head_sha="9" * 40)
@@ -748,13 +872,51 @@ class ResolveUpstreamTests(unittest.TestCase):
         with self.assertRaisesRegex(resolve.Refusal, "complete classified upstream range"):
             self.execute(IncompleteProvenance(artifact=False))
 
-    def test_logs_are_ignored_and_no_mutating_github_or_destructive_git_commands_exist(self):
-        root, _, _ = self.execute(FakeRunner())
-        self.assertIn(".logs/", (root / ".gitignore").read_text(encoding="utf-8"))
+    def test_no_mutating_github_or_destructive_git_commands_exist(self):
+        self.execute(FakeRunner())
         source = MODULE_PATH.read_text(encoding="utf-8")
         for forbidden in ("gh pr comment", "gh issue", "git reset", "git stash", "git clean",
                           "--force", "git push", "git pull"):
             self.assertNotIn(forbidden, source)
+
+    def test_repository_ignore_policy_excludes_only_resolver_artifacts(self):
+        actual_ignore = (MODULE_PATH.parent.parent / ".gitignore").read_text(encoding="utf-8")
+        with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}):
+            root = self.tracked_root({
+                ".gitignore": actual_ignore,
+                "server/routes/request.ts": "original\n",
+            })
+            prompt = root / ".logs/upstream-resolution/pr-55/codex-prompt.md"
+            handoff = root / ".upstream-sync/resolution-handoff.json"
+            for path in (prompt, handoff):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("diagnostic\n", encoding="utf-8")
+            runner = resolve.Runner()
+            self.assertEqual([], resolve.resolution_paths(runner, root, "HEAD"))
+
+            unrelated = [
+                ".logs/upstream-resolution/pr-55/unrelated.txt",
+                ".upstream-sync/other.json",
+                "unrelated.txt",
+            ]
+            for name in unrelated:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("unrelated\n", encoding="utf-8")
+            paths = resolve.resolution_paths(runner, root, "HEAD")
+            self.assertEqual(sorted(unrelated), paths)
+            with self.assertRaisesRegex(resolve.Refusal, "outside the deterministic"):
+                resolve.validate_resolution_scope(root, paths, ["server/routes/request.ts"])
+
+            for name in unrelated:
+                (root / name).unlink()
+            subprocess.run(["git", "add", "-f", "--", str(prompt.relative_to(root)),
+                            str(handoff.relative_to(root))], cwd=root, check=True)
+            staged = resolve.resolution_paths(runner, root, "HEAD")
+            self.assertEqual(sorted([prompt.relative_to(root).as_posix(),
+                                     handoff.relative_to(root).as_posix()]), staged)
+            with self.assertRaisesRegex(resolve.Refusal, "outside the deterministic"):
+                resolve.validate_resolution_scope(root, staged, ["server/routes/request.ts"])
 
     def test_selector_handles_zero_one_multiple_and_cancellation(self):
         with patch("builtins.print") as output:

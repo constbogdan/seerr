@@ -2,6 +2,9 @@ import type { Tag } from '@server/api/servarr/base';
 import {
   BYTES_PER_OVERFLOW_GB,
   resolveOverflowRoot,
+  resolveOverflowRouteRoot,
+  resolveSeriesPreferredRoot,
+  validateOverflowRouteRootMappings,
   type OverflowProvider,
   type OverflowSettings,
 } from '@server/constants/overflow';
@@ -16,7 +19,7 @@ export type OverflowPlacement = 'internal' | 'external';
 export type OverflowDecisionReason =
   | 'selected'
   | 'disabled'
-  | 'explicit-root'
+  | 'source-root-not-eligible'
   | 'existing-media-with-files'
   | 'existing-media-acquisition-active-or-unknown'
   | 'existing-series'
@@ -46,7 +49,7 @@ interface BaseEvaluationInput {
   provider: OverflowProvider;
   serviceId: number;
   configuredRootPath: string;
-  explicitRoot: boolean;
+  regularSourceRootPath: string;
 }
 
 export interface MovieOverflowEvaluationInput extends BaseEvaluationInput {
@@ -94,6 +97,22 @@ export const requestedRegularSeasonCount = (seasons: number[]): number =>
     seasons.filter((season) => Number.isSafeInteger(season) && season > 0)
   ).size;
 
+export const findUniqueStorageRoot = (
+  discovery: StorageDiscoveryResult,
+  provider: OverflowProvider,
+  serviceId: number,
+  path: string
+): StorageLocation | null => {
+  const normalizedPath = normalizedRootPath(path);
+  const matches = discovery.locations.filter(
+    (location) =>
+      location.provider === provider &&
+      location.serviceId === serviceId &&
+      normalizedRootPath(location.path) === normalizedPath
+  );
+  return matches.length === 1 ? matches[0] : null;
+};
+
 export const evaluateOverflowPlacement = (
   input: OverflowEvaluationInput
 ): OverflowPlacementDecision => {
@@ -106,7 +125,6 @@ export const evaluateOverflowPlacement = (
   ) {
     return noSelection('series-placement-disabled');
   }
-  if (input.explicitRoot) return noSelection('explicit-root');
   if (input.mediaType === 'movie' && input.existingMediaHasFiles) {
     return noSelection('existing-media-with-files');
   }
@@ -127,22 +145,27 @@ export const evaluateOverflowPlacement = (
       volume.locationIds.map((locationId) => [locationId, volume] as const)
     )
   );
-  const configuredPath = normalizedRootPath(input.configuredRootPath);
-  const configuredRoots = input.discovery.locations.filter(
-    (location) =>
-      location.provider === input.provider &&
-      location.serviceId === input.serviceId &&
-      normalizedRootPath(location.path) === configuredPath
+  const source = findUniqueStorageRoot(
+    input.discovery,
+    input.provider,
+    input.serviceId,
+    input.configuredRootPath
   );
-  if (configuredRoots.length !== 1) {
+  if (!source) {
     return noSelection('configured-root-not-found');
   }
-  const source = configuredRoots[0];
+  const regularSource = findUniqueStorageRoot(
+    input.discovery,
+    input.provider,
+    input.serviceId,
+    input.regularSourceRootPath
+  );
   const sourceVolume = volumeByLocation.get(source.id);
   if (!sourceVolume) return noSelection('missing-root');
 
   const resolveRoot = (
-    volume: PhysicalVolume | undefined
+    volume: PhysicalVolume | undefined,
+    useRouteMapping = false
   ):
     | { location: StorageLocation; reason?: never }
     | {
@@ -155,12 +178,17 @@ export const evaluateOverflowPlacement = (
       .filter((location): location is StorageLocation =>
         Boolean(location?.routable)
       );
-    const resolution = resolveOverflowRoot(source, candidates);
+    const resolution =
+      useRouteMapping && route
+        ? resolveOverflowRouteRoot(source, candidates, route.rootMappings)
+        : resolveOverflowRoot(source, candidates);
     switch (resolution.status) {
       case 'resolved':
         return { location: resolution.location };
       case 'destination-root-ambiguous':
         return { reason: 'ambiguous-destination-root' };
+      case 'invalid-root-mapping':
+        return { reason: 'missing-root' };
       case 'source-classification-missing':
       case 'destination-root-missing':
         return { reason: 'missing-root' };
@@ -184,6 +212,13 @@ export const evaluateOverflowPlacement = (
     const expansionId = input.settings.expansionSeriesVolumeId;
     if (!defaultId || !expansionId) {
       return noSelection('preferred-volume-not-configured');
+    }
+    if (
+      source.id !== regularSource?.id ||
+      source.isAnimation !== false ||
+      sourceVolume.id !== defaultId
+    ) {
+      return noSelection('source-root-not-eligible');
     }
     if (defaultId === expansionId) {
       return noSelection('same-physical-volume');
@@ -210,6 +245,17 @@ export const evaluateOverflowPlacement = (
 
   if (input.mediaType === 'movie' && !route) {
     return noSelection('missing-route');
+  }
+  if (
+    input.mediaType === 'movie' &&
+    !(
+      (source.id === regularSource?.id && source.isAnimation === false) ||
+      route?.rootMappings?.some(
+        (mapping) => mapping.sourceLocationId === source.id
+      )
+    )
+  ) {
+    return noSelection('source-root-not-eligible');
   }
   if (
     input.mediaType === 'movie' &&
@@ -248,11 +294,35 @@ export const evaluateOverflowPlacement = (
     if (thresholdBytes > mappedSource!.totalSpace!) {
       return noSelection('threshold-exceeds-source-capacity');
     }
+    const rootsFor = (volume: PhysicalVolume) =>
+      volume.locationIds
+        .map((locationId) => locations.get(locationId))
+        .filter((candidate): candidate is StorageLocation =>
+          Boolean(candidate?.routable)
+        );
+    const eligibleSources = rootsFor(mappedSource!).filter(
+      (candidate) =>
+        (candidate.id === regularSource?.id &&
+          candidate.isAnimation === false) ||
+        movieRoute.rootMappings?.some(
+          (mapping) => mapping.sourceLocationId === candidate.id
+        )
+    );
+    const mappingStatus = validateOverflowRouteRootMappings(
+      eligibleSources,
+      mappedDestination ? rootsFor(mappedDestination) : [],
+      movieRoute.rootMappings
+    );
+    if (mappingStatus !== 'resolved') {
+      return noSelection(
+        mappingStatus === 'destination-root-ambiguous'
+          ? 'ambiguous-destination-root'
+          : 'missing-root'
+      );
+    }
     if (mappedSource!.freeSpace! > thresholdBytes) {
       placement = 'internal';
-      const resolved = resolveRoot(mappedSource);
-      if (!resolved.location) return noSelection(resolved.reason);
-      location = resolved.location;
+      location = source;
     } else {
       if (
         !usableVolume(mappedDestination) ||
@@ -261,7 +331,7 @@ export const evaluateOverflowPlacement = (
         return noSelection('destination-capacity-unavailable');
       }
       placement = 'external';
-      const resolved = resolveRoot(mappedDestination);
+      const resolved = resolveRoot(mappedDestination, true);
       if (!resolved.location) return noSelection(resolved.reason);
       location = resolved.location;
     }
@@ -281,7 +351,29 @@ export const evaluateOverflowPlacement = (
     if (!volumeSuitable(selectedVolume)) {
       return noSelection('destination-capacity-unavailable');
     }
-    const resolved = resolveRoot(selectedVolume);
+    const resolved = (() => {
+      if (!selectedVolume) return { reason: 'missing-root' as const };
+      const candidates = selectedVolume.locationIds
+        .map((locationId) => locations.get(locationId))
+        .filter((candidate): candidate is StorageLocation =>
+          Boolean(candidate?.routable)
+        );
+      const resolution = resolveSeriesPreferredRoot(
+        source,
+        candidates,
+        selectedVolume.id,
+        input.settings.seriesRootPreferences
+      );
+      return resolution.status === 'resolved'
+        ? { location: resolution.location }
+        : {
+            reason: (resolution.status === 'destination-root-ambiguous'
+              ? 'ambiguous-destination-root'
+              : 'missing-root') as
+              | 'ambiguous-destination-root'
+              | 'missing-root',
+          };
+    })();
     if (!resolved.location) return noSelection(resolved.reason);
     location = resolved.location;
     placement =

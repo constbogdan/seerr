@@ -116,7 +116,7 @@ const movieInput = (overrides = {}) => ({
   provider: 'radarr' as const,
   serviceId: 1,
   configuredRootPath: '/volume1/movies',
-  explicitRoot: false,
+  regularSourceRootPath: '/volume1/movies',
   existingMediaHasFiles: false,
   existingMediaAcquisitionActiveOrUnknown: false,
   ...overrides,
@@ -156,6 +156,125 @@ describe('Overflow routing evaluation', () => {
       assert.equal(decision.location?.id, expectedLocationId);
     });
   }
+
+  it('routes the Volume 1 Movie root to the explicitly selected Volume 9 root', () => {
+    const movieSource = {
+      ...source,
+      id: 'radarr:0:root:9',
+      serviceId: 0,
+      rootFolderId: 9,
+      path: '/volume1/media-movies/movies',
+    };
+    const movieTarget = {
+      ...destination,
+      id: 'radarr:0:root:12',
+      serviceId: 0,
+      rootFolderId: 12,
+      path: '/volume9/media-movies/movies',
+    };
+    const documentary = {
+      ...movieTarget,
+      id: 'radarr:0:root:14',
+      rootFolderId: 14,
+      path: '/volume9/media-movies/documentaries',
+    };
+    const base = discovery(movieSource, movieTarget);
+    const ambiguous = {
+      ...base,
+      locations: [...base.locations, documentary],
+      volumes: [
+        base.volumes[0],
+        {
+          ...base.volumes[1],
+          locationIds: [movieTarget.id, documentary.id],
+        },
+      ],
+    };
+    const mappedSettings: OverflowSettings = {
+      ...settings,
+      routes: [
+        {
+          ...settings.routes[0],
+          rootMappings: [
+            {
+              sourceLocationId: movieSource.id,
+              destinationLocationId: movieTarget.id,
+            },
+          ],
+        },
+      ],
+    };
+    const input = movieInput({
+      discovery: ambiguous,
+      settings: mappedSettings,
+      serviceId: 0,
+      configuredRootPath: movieSource.path,
+      regularSourceRootPath: movieSource.path,
+    });
+    assert.equal(evaluateOverflowPlacement(input).location?.id, movieTarget.id);
+    assert.equal(
+      evaluateOverflowPlacement(
+        movieInput({
+          ...input,
+          settings: { ...mappedSettings, routes: settings.routes },
+        })
+      ).reason,
+      'ambiguous-destination-root'
+    );
+    assert.equal(
+      evaluateOverflowPlacement(
+        movieInput({
+          ...input,
+          settings: {
+            ...mappedSettings,
+            routes: [
+              {
+                ...mappedSettings.routes[0],
+                rootMappings: [
+                  {
+                    sourceLocationId: movieSource.id,
+                    destinationLocationId: documentary.id,
+                  },
+                ],
+              },
+            ],
+          },
+        })
+      ).location?.id,
+      documentary.id,
+      'the destination is chosen by the saved ID, not by a name or path guess'
+    );
+    assert.equal(
+      evaluateOverflowPlacement(
+        movieInput({
+          ...input,
+          settings: {
+            ...mappedSettings,
+            routes: [
+              {
+                ...mappedSettings.routes[0],
+                rootMappings: [
+                  {
+                    sourceLocationId: movieSource.id,
+                    destinationLocationId: 'radarr:0:root:99',
+                  },
+                ],
+              },
+            ],
+          },
+        })
+      ).selected,
+      false,
+      'a stale saved ID cannot fall back to the remaining compatible root'
+    );
+    assert.equal(
+      evaluateOverflowPlacement(
+        movieInput({ ...input, existingMediaHasFiles: true })
+      ).selected,
+      false,
+      'configuration alone must not relocate an existing Movie'
+    );
+  });
 
   it('evaluates the Overflow threshold against the minimum shared-volume free-space reading', () => {
     const regularSource = {
@@ -209,7 +328,7 @@ describe('Overflow routing evaluation', () => {
     assert.equal(decision.location?.id, destination.id);
   });
 
-  it('resolves the matching media classification without merging roots on a shared volume', () => {
+  it('keeps independent roots off-scope unless explicitly mapped', () => {
     const lowSource = { ...source, freeSpace: 49 * gib };
     const animationDestination = {
       ...destination,
@@ -263,8 +382,36 @@ describe('Overflow routing evaluation', () => {
           discovery: classifiedDiscovery,
           configuredRootPath: animationSource.path,
         })
+      ).reason,
+      'source-root-not-eligible'
+    );
+    assert.equal(
+      evaluateOverflowPlacement(
+        movieInput({
+          discovery: classifiedDiscovery,
+          configuredRootPath: animationSource.path,
+          settings: {
+            ...settings,
+            routes: [
+              {
+                ...settings.routes[0],
+                rootMappings: [
+                  {
+                    sourceLocationId: lowSource.id,
+                    destinationLocationId: destination.id,
+                  },
+                  {
+                    sourceLocationId: animationSource.id,
+                    destinationLocationId: animationDestination.id,
+                  },
+                ],
+              },
+            ],
+          },
+        })
       ).location?.id,
-      animationDestination.id
+      animationDestination.id,
+      'an independent root requires an explicit source mapping'
     );
 
     const duplicateRegular = {
@@ -298,11 +445,95 @@ describe('Overflow routing evaluation', () => {
     );
   });
 
-  it('fails closed for explicit roots, existing files, missing roots, and unknown capacity', () => {
+  it('routes only the configured Movie source when a same-volume Documentary root is independent', () => {
+    const documentarySource = {
+      ...source,
+      id: 'radarr:1:root:15',
+      rootFolderId: 15,
+      path: '/volume1/documentaries',
+    };
+    const documentaryTarget = {
+      ...destination,
+      id: 'radarr:1:root:16',
+      rootFolderId: 16,
+      path: '/volume9/documentaries',
+    };
+    const base = discovery({ ...source, freeSpace: 49 * gib });
+    const mixed = {
+      ...base,
+      locations: [...base.locations, documentarySource, documentaryTarget],
+      volumes: base.volumes.map((candidate) =>
+        candidate.id === 'physical:volume1'
+          ? {
+              ...candidate,
+              locationIds: [...candidate.locationIds, documentarySource.id],
+            }
+          : {
+              ...candidate,
+              locationIds: [...candidate.locationIds, documentaryTarget.id],
+            }
+      ),
+    };
+    const mapped = {
+      ...settings,
+      routes: [
+        {
+          ...settings.routes[0],
+          rootMappings: [
+            {
+              sourceLocationId: source.id,
+              destinationLocationId: destination.id,
+            },
+          ],
+        },
+      ],
+    };
     assert.equal(
-      evaluateOverflowPlacement(movieInput({ explicitRoot: true })).reason,
-      'explicit-root'
+      evaluateOverflowPlacement(
+        movieInput({ discovery: mixed, settings: mapped })
+      ).location?.id,
+      destination.id
     );
+    assert.equal(
+      evaluateOverflowPlacement(
+        movieInput({
+          discovery: mixed,
+          settings: mapped,
+          configuredRootPath: documentarySource.path,
+        })
+      ).reason,
+      'source-root-not-eligible'
+    );
+    assert.equal(
+      evaluateOverflowPlacement(
+        movieInput({
+          discovery: mixed,
+          settings: {
+            ...mapped,
+            routes: [
+              {
+                ...mapped.routes[0],
+                rootMappings: [
+                  {
+                    sourceLocationId: source.id,
+                    destinationLocationId: destination.id,
+                  },
+                  {
+                    sourceLocationId: documentarySource.id,
+                    destinationLocationId: documentaryTarget.id,
+                  },
+                ],
+              },
+            ],
+          },
+          configuredRootPath: documentarySource.path,
+        })
+      ).location?.id,
+      documentaryTarget.id
+    );
+  });
+
+  it('fails closed for existing files, missing roots, and unknown capacity', () => {
     assert.equal(
       evaluateOverflowPlacement(movieInput({ existingMediaHasFiles: true }))
         .reason,
@@ -399,7 +630,7 @@ describe('Overflow routing evaluation', () => {
       provider: 'sonarr' as const,
       serviceId: 2,
       configuredRootPath: '/volume3/shows',
-      explicitRoot: false,
+      regularSourceRootPath: '/volume3/shows',
       existingSeries: false,
       requestedRegularSeasonNumbers: [0, 1, 2],
     };
@@ -453,8 +684,11 @@ describe('Overflow routing evaluation', () => {
       'existing-series'
     );
     assert.equal(
-      evaluateOverflowPlacement({ ...base, explicitRoot: true }).reason,
-      'explicit-root'
+      evaluateOverflowPlacement({
+        ...base,
+        configuredRootPath: '/volume9/shows',
+      }).reason,
+      'source-root-not-eligible'
     );
     const unavailableExternal = {
       ...sonarrDestination,
@@ -471,6 +705,97 @@ describe('Overflow routing evaluation', () => {
       'internal'
     );
     const missingExpansion = discovery(sonarrSource, sonarrDestination);
+    const alternate = {
+      ...sonarrDestination,
+      id: 'sonarr:2:root:22',
+      rootFolderId: 22,
+      path: '/volume9/docuseries',
+    };
+    const ambiguousDiscovery = discovery(sonarrSource, sonarrDestination);
+    ambiguousDiscovery.locations.push(alternate);
+    ambiguousDiscovery.volumes[1].locationIds.push(alternate.id);
+    const expansionInput = {
+      ...base,
+      discovery: ambiguousDiscovery,
+      requestedRegularSeasonNumbers: [1, 2, 3],
+    };
+    assert.equal(
+      evaluateOverflowPlacement(expansionInput).reason,
+      'ambiguous-destination-root'
+    );
+    assert.equal(
+      evaluateOverflowPlacement({
+        ...expansionInput,
+        settings: {
+          ...seriesSettings,
+          seriesRootPreferences: [
+            {
+              sourceLocationId: sonarrSource.id,
+              destinationVolumeId: 'physical:volume9',
+              destinationLocationId: sonarrDestination.id,
+            },
+          ],
+        },
+      }).location?.id,
+      sonarrDestination.id
+    );
+    assert.equal(
+      evaluateOverflowPlacement({
+        ...expansionInput,
+        settings: {
+          ...seriesSettings,
+          seriesRootPreferences: [
+            {
+              sourceLocationId: sonarrSource.id,
+              destinationVolumeId: 'physical:volume9',
+              destinationLocationId: 'sonarr:2:root:999',
+            },
+          ],
+        },
+      }).reason,
+      'missing-root',
+      'a stale preference must not pick another Sonarr root'
+    );
+    const defaultAlternative = {
+      ...sonarrSource,
+      id: 'sonarr:2:root:23',
+      rootFolderId: 23,
+      path: '/volume3/docuseries',
+    };
+    const ambiguousDefault = discovery(sonarrSource, sonarrDestination);
+    ambiguousDefault.locations.push(defaultAlternative);
+    ambiguousDefault.volumes[0].locationIds.push(defaultAlternative.id);
+    assert.equal(
+      evaluateOverflowPlacement({
+        ...base,
+        discovery: ambiguousDefault,
+        configuredRootPath: defaultAlternative.path,
+      }).reason,
+      'source-root-not-eligible',
+      'another regular Sonarr root on the default volume is off-scope'
+    );
+    assert.equal(
+      evaluateOverflowPlacement({ ...base, discovery: ambiguousDefault })
+        .reason,
+      'ambiguous-destination-root'
+    );
+    assert.equal(
+      evaluateOverflowPlacement({
+        ...base,
+        discovery: ambiguousDefault,
+        settings: {
+          ...seriesSettings,
+          seriesRootPreferences: [
+            {
+              sourceLocationId: sonarrSource.id,
+              destinationVolumeId: 'physical:volume1',
+              destinationLocationId: sonarrSource.id,
+            },
+          ],
+        },
+      }).location?.id,
+      sonarrSource.id
+    );
     missingExpansion.locations = [sonarrSource];
     missingExpansion.volumes = [missingExpansion.volumes[0]];
     assert.equal(
@@ -505,7 +830,7 @@ describe('Overflow routing evaluation', () => {
       provider: 'sonarr' as const,
       serviceId: 2,
       configuredRootPath: sonarrSource.path,
-      explicitRoot: false,
+      regularSourceRootPath: sonarrSource.path,
       existingSeries: false,
       requestedRegularSeasonNumbers: [1, 2, 3],
     };

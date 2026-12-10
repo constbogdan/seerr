@@ -3,6 +3,7 @@ export const watchlistCategories = [
   'movies',
   'series',
   'animation',
+  'documentary',
 ] as const;
 export type WatchlistCategory = (typeof watchlistCategories)[number];
 

@@ -4,6 +4,61 @@ The downstream Watchlist is an explicit, user-owned statement of future viewing
 intent. Requests, availability, acquisition, playback, completion, and future
 preference signals do not add or remove Watchlist membership.
 
+## Personal API foundations for Mosaic
+
+Personal membership is now the `watchlist` dimension of authenticated
+`GET /api/v1/media/membership`. It still checks the current user's local
+Watchlist rows, including rows without a Media link; no owner override or
+remote Plex lookup is involved. See [MEDIA_MEMBERSHIP.md](MEDIA_MEMBERSHIP.md)
+for the bounded typed-key and failure contract. Existing delegated
+`WATCHLIST_VIEW` reads on other routes are unchanged.
+
+Existing local list reads optionally accept `includeArtwork=true`. Omitted or
+false leaves their response shape and provider work unchanged. When requested,
+each saved row gains `artwork: { posterPath, backdropPath }`, using public TMDB
+image paths (not full URLs), or `artwork: null` if lookup fails or times out.
+The same TMDB details response also supplies optional `overview`, `voteAverage`,
+and `voteCount` on the row; `genreIds` retains the stored Watchlist value when
+present and otherwise uses the response's validated genre IDs without writing
+back to the stored row. Missing or invalid summary fields are null/omitted, not
+a reason to remove a saved title. Existing clients may ignore these additive
+fields, and older servers may omit them.
+Missing individual images are null. Title, original added date, owner, ordering,
+filtered totals and pagination are preserved. Only the selected page is enriched,
+with typed-title deduplication, at most three concurrent lookups, a three-second
+page deadline and abort signals. Queued work stops on expiry; late metadata does
+not change the returned page. Lookups reuse the existing TMDB cache and bounded
+transport, fetch no credits/trailer fallback, and project no private user,
+playback or request data. Plex reads ignore this option and remain unchanged.
+
+To list **all** personal saved titles, clients must explicitly use
+`owner=me&category=all&sort=added_desc&watched=all&libraryStatus=any` on
+`GET /api/v1/discover/watchlist`; existing defaults still hide watched titles
+and titles with physical library history. Movies and Shows exclude stored TMDb
+genres 16 and 99 for every client using the category filter. The `documentary`
+category includes Movie and TV entries with stored genre 99, while `animation` includes
+both media types with stored genre 16; a title with both genres appears in both
+specialized categories. `all` includes unclassified entries. Null genre data
+remains excluded from general/specialized categories, while an empty stored
+genre list remains eligible for its general media-type category. Classification
+precedes pagination and uses stored genres, not response-only
+artwork enrichment. Artwork is not Jellyfin ownership,
+request status or playback readiness. Add/remove operations remain personal.
+
+Both existing Watchlist GET routes accept optional local-only
+`mediaType=movie|tv` and `genre=<id>[,<id>...]` parameters. `mediaType` is an
+independent constraint, including within Animation and Documentary. Genre IDs
+are positive safe TMDb integers, with at most 32 comma-separated selections;
+duplicate IDs are normalized. All selected genres must match (**AND**), as in
+TMDb Discover's comma convention. The filters narrow the category, owner,
+watched and physical-library predicates before totals and pagination. Exact
+stored-genre token matching means genre 16 does not match 116. Omission retains
+the previous unrestricted behavior. Malformed or repeated parameters return
+400 rather than silently broadening results. Plex-backed user Watchlists reject
+these two optional filters with 400 because their remote pages cannot apply
+them; existing Plex reads without these filters are unchanged. No genre facets,
+counts, extra metadata requests or new persistence are involved.
+
 ## Completion projection
 
 Seerr stores a narrow projection of the same user's current Jellyfin completion
@@ -152,15 +207,15 @@ positive **Watched** state uses the cyan Play indicator in the top-right state
 column, while Movie/Series remains top left and owner attribution remains
 bottom left in the all-users view.
 
-| Card element | Semantic class | Interaction / primitive |
-| --- | --- | --- |
-| Watchlist star, Blocklist prohibition icon | Secondary action | Hover-only native `Button` + `Tooltip`; activation mutates the explicit user state. |
-| Request download arrow | Primary action | Native primary `Button` + `Tooltip`; activation opens the existing request modal. |
-| Available, Requested, Partially Available, Processing, Blocklisted | Lifecycle state | Persistent, non-clickable `StatusBadgeMini`. |
-| Movie/Series | Classification | Persistent, non-clickable badge in the top-left region. |
-| Watched | Current user state | Persistent, non-clickable Play indicator in the top-right state column. |
-| Watchlist owner | Attribution | Persistent, non-clickable bottom-left badge in the all-users view. |
-| Error-card cleanup | Destructive action | Red native danger button; it is intentionally not normalized into a neutral state badge. |
+| Card element                                                       | Semantic class     | Interaction / primitive                                                                  |
+| ------------------------------------------------------------------ | ------------------ | ---------------------------------------------------------------------------------------- |
+| Watchlist star, Blocklist prohibition icon                         | Secondary action   | Hover-only native `Button` + `Tooltip`; activation mutates the explicit user state.      |
+| Request download arrow                                             | Primary action     | Native primary `Button` + `Tooltip`; activation opens the existing request modal.        |
+| Available, Requested, Partially Available, Processing, Blocklisted | Lifecycle state    | Persistent, non-clickable `StatusBadgeMini`.                                             |
+| Movie/Series                                                       | Classification     | Persistent, non-clickable badge in the top-left region.                                  |
+| Watched                                                            | Current user state | Persistent, non-clickable Play indicator in the top-right state column.                  |
+| Watchlist owner                                                    | Attribution        | Persistent, non-clickable bottom-left badge in the all-users view.                       |
+| Error-card cleanup                                                 | Destructive action | Red native danger button; it is intentionally not normalized into a neutral state badge. |
 
 The apparent historical “two icon systems” comes from these distinct native
 primitives: outlined 24px Heroicons inside interactive buttons versus solid
@@ -173,8 +228,10 @@ clickable or erasing destructive color.
 - This enrichment never creates Requests or drives acquisition. The existing,
   separately configured Plex Watchlist auto-request behavior is unchanged.
 - Watched is current completion, not immutable history or sentiment.
-- Likes, dislikes, favorites, recommendations, Historical Library, and Activity
-  are separate future features.
+- Sentiment, favorites and recommendations are not Watchlist membership. The
+  implemented [Library History/Activity](LIBRARY_HISTORY.md) and native
+  [Jellyfin preferences](JELLYFIN_PREFERENCES.md) have separate authorities;
+  do not label them unimplemented or infer intent from their state.
 - Library's Jellyfin Activity projection owns the universally visible watched
   aggregate for metrics-included users. Watchlist continues to consume its own
   user-scoped current projection; the two projections do not infer membership
