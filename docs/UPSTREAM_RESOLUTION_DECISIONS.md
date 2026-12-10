@@ -67,6 +67,34 @@ direct merge, branch replacement, or force push.
 
 ## Seerr resolution entries
 
+### Managed Draft #55: original three-commit episode (local review)
+
+Episode `a43df89c8ca620072111cb64991651105026f51491e314259ea89b7a31c3e341`
+retains original Draft head `60dc90528868c1ab08fe669122105e9066e4be34`,
+downstream `c25e3eb82be9b8710ac1d38e52e83c09cfb5cf9b`, and upstream
+`886adac27597b45cd901099cd02a0b46d9d3cb7f`. Current downstream
+`19a8ef2ac48ccd91952d0f29034a25c2203ab88c` was reconciled separately as
+`e4a8400e6a65bd669a868aede56f2a328efd6e8a`, with ordered parents
+`[60dc90528868c1ab08fe669122105e9066e4be34, 19a8ef2ac48ccd91952d0f29034a25c2203ab88c]`.
+The newer waiting observation authenticates the blocker, not a broader upstream
+target. The final upstream merge must have ordered parents `[e4a8400e6a65bd669a868aede56f2a328efd6e8a, 886adac27597b45cd901099cd02a0b46d9d3cb7f]`.
+
+For `server/routes/request.ts`, use the stored request type for permission and
+edit dispatch, preserve downstream's explicit media-type mismatch rejection,
+and restrict Series advanced override edits to advanced users or managers.
+Retain downstream season resolution and its 400 response for invalid or empty
+seasons: the upstream array-only check would conflict with the supported `all`
+value. Existing request locks, quota, ownership, season and availability
+handling remain in place. The already integrated creation and subscriber
+permission corrections, Helm zero/one replicas, and Slack label fixes remain.
+The media-type mismatch regression expects downstream's existing 400, not 403.
+The resolver-authenticated expanded test handoff passed 737 tests in 118 suites
+with no skips in Fast validation, and server type checking passed. The request
+source and focused-test blobs are identical to the earlier 128-test semantic
+review. Those tests preceded this documentation-only result update; hosted Full
+and Draft readiness remain separate gates. The active merge and this entry do
+not authorize publication.
+
 ### Manual Stage 1: pre-lockfile integration
 
 This operator-approved manual integration was not a managed Draft episode. The
