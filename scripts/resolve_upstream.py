@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import seerr_validation_policy
+import hosted_upstream
 from seerr_repository import (
     PROTECTED_BRANCH,
     SEERR_DOWNSTREAM_REPOSITORY,
@@ -913,12 +914,13 @@ def derive_filters(root: Path, paths: list[str], attention: list[str]) -> list[s
     return sorted(set(mapped) | changed_tests)
 
 
-def validate_resolution_scope(root: Path, paths: list[str], attention: list[str]) -> None:
+def validate_resolution_scope(root: Path, paths: list[str], attention: list[str],
+                              extensions: set[str] | None = None) -> None:
     attention_set = set(attention)
     attention_filters, _ = seerr_validation_policy.focused_tests(attention, root)
     unrelated = []
     for path in paths:
-        if path in attention_set or path == ".upstream-sync/blocked-context.json":
+        if path in attention_set or path in (extensions or set()) or path == ".upstream-sync/blocked-context.json":
             continue
         if _is_focused_test(path):
             try:
@@ -934,6 +936,108 @@ def validate_resolution_scope(root: Path, paths: list[str], attention: list[str]
     if unrelated:
         raise Refusal("Resolution contains paths outside the deterministic attention/test scope: " +
                       ", ".join(unrelated))
+
+
+def resolution_extensions(root: Path, runner: Runner, candidate: Candidate,
+                          paths: list[str], first_parent: str) -> tuple[dict, list[str]]:
+    """Authenticate explicitly reviewed scope additions, not arbitrary local files."""
+    path = root / RESOLUTION_HANDOFF
+    if not path.is_file():
+        return {}, []
+    try:
+        handoff = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise Refusal(f"Semantic filter handoff is malformed: {error}") from error
+    extensions = handoff.get("scope_extensions", []) if isinstance(handoff, dict) else None
+    if extensions == []:
+        return {}, []
+    if not isinstance(extensions, list):
+        raise Refusal("Scope extensions must be an array.")
+    expected = {
+        "schema_version": 1,
+        "pr_number": int(candidate.pr["number"]),
+        "episode_id": marker(candidate.pr.get("body", "")),
+        "branch": candidate.pr["head"]["ref"],
+        "head_sha": candidate.pr["head"]["sha"],
+        "reviewed_source_sha": git_text(runner, root, "rev-parse", "HEAD"),
+        "first_parent_sha": first_parent,
+        "upstream_sha": candidate.observation.get("upstream_sha"),
+        "protected_sha": candidate.current_main or candidate.observation.get("downstream_sha"),
+    }
+    if any(handoff.get(key) != value for key, value in expected.items()):
+        raise Refusal("Scope extension handoff identity mismatch.")
+    unstaged = git_text(runner, root, "diff", "--no-renames", "--name-only", "--")
+    untracked = git_text(runner, root, "ls-files", "--others", "--exclude-standard")
+    if unstaged or untracked:
+        raise Refusal("Scope extension requires all reviewed files staged and no untracked files.")
+    tree = git_text(runner, root, "write-tree")
+    if not re.fullmatch(r"[0-9a-f]{40}", tree) or handoff.get("reviewed_tree_sha") != tree:
+        raise Refusal("Scope extension reviewed tree mismatch.")
+    try:
+        policy = hosted_upstream.load_policy(root / "scripts/upstream_ownership_policy.json")
+        protected_policy = json.loads(git_text(
+            runner, root, "show", f"{expected['protected_sha']}:scripts/upstream_ownership_policy.json"
+        ))
+    except (OSError, ValueError, TypeError, hosted_upstream.IdentityError) as error:
+        raise Refusal("Cannot authenticate protected ownership policy.") from error
+    if policy != protected_policy:
+        raise Refusal("Local ownership policy differs from authenticated protected policy.")
+    docs = policy.get("resolutionDocumentationPaths", [])
+    if not isinstance(docs, list) or any(
+        not isinstance(item, str) or not item.startswith("docs/")
+        or policy["paths"].get(item) != "DOWNSTREAM-OWNED" for item in docs
+    ):
+        raise Refusal("Invalid resolution documentation policy.")
+    incoming = {
+        item.get("path") for item in candidate.observation.get("automation_changes", [])
+        if item.get("ownership") in ("FOLLOW", "REVIEW")
+        and item.get("old_ownership") != "DOWNSTREAM-OWNED"
+        and item.get("new_ownership") != "DOWNSTREAM-OWNED"
+    }
+    comparison = candidate.observation.get("comparison_baseline", "")
+    upstream = candidate.observation.get("upstream_sha", "")
+    if not all(re.fullmatch(r"[0-9a-f]{40}", ref) for ref in (comparison, upstream)):
+        raise Refusal("Scope extensions require immutable upstream comparison identities.")
+    incoming &= set(git_text(runner, root, "diff", "--no-renames", "--name-only",
+                             comparison, upstream, "--").splitlines())
+    authorized = {}
+    required_tests = set()
+    declared_tests = handoff.get("test_filters")
+    if not isinstance(declared_tests, list):
+        raise Refusal("Scope extensions require an authenticated test plan.")
+    for item in extensions:
+        if not isinstance(item, dict) or set(item) != {"path", "kind", "justification", "tests"}:
+            raise Refusal("Malformed scope extension.")
+        name, kind, reason, tests = (item[key] for key in ("path", "kind", "justification", "tests"))
+        if (not isinstance(name, str) or name not in paths or name in authorized
+                or not isinstance(reason, str) or not 20 <= len(reason.strip()) <= 500
+                or not reason.isprintable()
+                or not isinstance(tests, list) or not tests
+                or any(not isinstance(test, str) or test not in declared_tests for test in tests)):
+            raise Refusal("Scope extension needs a unique changed path, justification and declared tests.")
+        if kind == "upstream":
+            if name not in incoming or hosted_upstream.ownership(name, policy) == "DOWNSTREAM-OWNED":
+                raise Refusal("Scope extension is not an authenticated incoming path.")
+        elif kind == "documentation":
+            if name not in docs:
+                raise Refusal("Scope extension is not approved resolution documentation.")
+        else:
+            raise Refusal("Unknown scope extension kind.")
+        validate_filter_targets(root, tests, paths)
+        required_tests.update(tests)
+        authorized[name] = {"kind": kind, "justification": reason.strip(), "tests": tests}
+    return authorized, sorted(required_tests)
+
+
+def unresolved_semantic_paths(runner: Runner, root: Path, paths: list[str],
+                   reconciliation_paths: list[str], reconciliation: str) -> list[str]:
+    """Do not exempt subsequent semantic edits merely because reconciliation touched a path."""
+    if not reconciliation_paths:
+        return paths
+    staged = set(git_text(runner, root, "diff", "--cached", "--no-renames",
+                          "--name-only", reconciliation, "--").splitlines())
+    unstaged = set(git_text(runner, root, "diff", "--no-renames", "--name-only", "--").splitlines())
+    return sorted(set(paths) - (set(reconciliation_paths) - staged - unstaged))
 
 
 def validate_filter_targets(root: Path, filters: list[str], reviewed_paths=()) -> None:
@@ -1129,18 +1233,32 @@ def publication_phase(root: Path, runner: Runner, candidate: Candidate, input_fn
     reconciliation_paths = validate_reconciliation_scope(
         runner, root, candidate, resolution_first_parent
     )
-    upstream_paths = sorted(set(paths) - set(reconciliation_paths))
-    validate_resolution_scope(root, upstream_paths, attention)
+    upstream_paths = unresolved_semantic_paths(runner, root, paths, reconciliation_paths, resolution_first_parent)
+    extensions, extension_tests = resolution_extensions(
+        root, runner, candidate, upstream_paths, resolution_first_parent
+    )
+    if extensions and not native_conflict:
+        raise Refusal("Scope extensions require an active native upstream merge.")
+    extension_tree = git_text(runner, root, "write-tree") if extensions else None
+    validate_resolution_scope(root, upstream_paths, attention, set(extensions))
     derived_filters = derive_filters(root, paths, attention)
     validate_filter_targets(root, derived_filters, paths)
     filters, filter_source = resolution_filters(
         root, runner, candidate, derived_filters, paths
     )
+    if not set(extension_tests) <= set(filters):
+        raise Refusal("Scope extension tests are missing from the final test plan.")
     print("\nPublication plan")
     print(f"PR: #{candidate.pr['number']} (same Draft)")
     print("Changes:")
     for path in paths:
         print(f"- {path}")
+    if extensions:
+        print("Explicit scope extensions (review exact staged tree and justification):")
+        for path, entry in extensions.items():
+            print(f"- {path} [{entry['kind']}]: {entry['justification']}")
+            print(f"  Tests: {', '.join(entry['tests'])}")
+        print(f"  Reviewed tree: {git_text(runner, root, 'write-tree')}")
     print("Validation:\n  Focused tests:")
     for test_filter in filters:
         print(f"  - {test_filter}")
@@ -1182,21 +1300,28 @@ def publication_phase(root: Path, runner: Runner, candidate: Candidate, input_fn
     current_reconciliation_paths = validate_reconciliation_scope(
         runner, root, current, resolution_first_parent
     )
-    validate_resolution_scope(
-        root, sorted(set(current_paths) - set(current_reconciliation_paths)), attention
+    current_upstream_paths = unresolved_semantic_paths(
+        runner, root, current_paths, current_reconciliation_paths, resolution_first_parent
     )
+    current_extensions, current_extension_tests = resolution_extensions(
+        root, runner, current, current_upstream_paths, resolution_first_parent
+    )
+    validate_resolution_scope(root, current_upstream_paths, attention, set(current_extensions))
     current_derived_filters = derive_filters(root, current_paths, attention)
     validate_filter_targets(root, current_derived_filters, current_paths)
     current_filters, _ = resolution_filters(
         root, runner, current, current_derived_filters, current_paths
     )
-    if current_paths != paths or current_filters != filters:
+    if (current_paths != paths or current_filters != filters or current_extensions != extensions
+            or current_extension_tests != extension_tests):
         raise Refusal("Resolution scope or focused-test plan changed after approval; rerun and review it.")
     if native_conflict:
         authenticate_upstream_history(runner, root, current.observation["upstream_sha"])
         _, tree = commit_native_resolution(
             runner, root, current, current_paths, resolution_first_parent
         )
+        if extension_tree and tree != extension_tree:
+            raise Refusal("Resolved commit tree changed after scope-extension approval.")
         first = resolution_first_parent
         second = current.observation["upstream_sha"]
         command = prepare_command(
@@ -1309,6 +1434,10 @@ narrowest meaningful existing or newly added tests. The resolver authenticates
 the binding and source-controlled targets, and refuses a handoff that omits its
 deterministic coverage floor, before passing the exact filters to prepare-pr. If
 no suitable focused Seerr test exists, add the required test before publication.
+
+If an authorized semantic decision must extend the deterministic scope, follow
+the tree-bound `scope_extensions` procedure in docs/UPSTREAM_SYNC.md. A handoff
+is a review record, not publication approval.
 
 Do not push, commit the active merge, mark the PR Ready, rewrite candidate history,
 or force-update the branch. Resolve and stage the reviewed merge paths; the resolver

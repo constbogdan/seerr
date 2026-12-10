@@ -1109,6 +1109,184 @@ class ResolveUpstreamTests(unittest.TestCase):
                 "server/lib/watchlistsync.ts",
             ], attention)
 
+    def test_explicit_scope_extension_authentication_and_rejections(self):
+        source = "server/migration/sqlite/1234567890123-Example.ts"
+        test = "server/lib/Example.test.ts"
+        docs = "docs/UPSTREAM_RESOLUTION_DECISIONS.md"
+        policy = json.dumps({
+            "schemaVersion": 1,
+            "defaultAutomationOwnership": "REVIEW",
+            "resolutionDocumentationPaths": [docs],
+            "paths": {docs: "DOWNSTREAM-OWNED"},
+        })
+        root = self.tracked_root({
+            ".gitignore": ".upstream-sync/resolution-handoff.json\n",
+            "scripts/upstream_ownership_policy.json": policy,
+            source: "export {};\n", test: "test('migration', () => {});\n",
+            docs: "resolution ledger\n",
+        })
+        runner = resolve.Runner()
+        head = resolve.git_text(runner, root, "rev-parse", "HEAD")
+        tree = resolve.git_text(runner, root, "write-tree")
+        candidate = self.candidate(33, "server/other.ts", UPSTREAM)
+        candidate.observation.update({
+            "comparison_baseline": "9" * 40,
+            "automation_changes": [{"path": source, "ownership": "FOLLOW"}],
+        })
+        paths = [source, docs, test]
+        extensions = [
+            {"path": source, "kind": "upstream", "justification": "Preserve downstream database relationships", "tests": [test]},
+            {"path": docs, "kind": "documentation", "justification": "Record the reviewed semantic decisions", "tests": [test]},
+        ]
+        payload = {
+            "schema_version": 1, "pr_number": 33,
+            "episode_id": resolve.marker(candidate.pr["body"]),
+            "branch": candidate.pr["head"]["ref"], "head_sha": candidate.pr["head"]["sha"],
+            "reviewed_source_sha": head, "first_parent_sha": head,
+            "upstream_sha": UPSTREAM, "protected_sha": DOWNSTREAM,
+            "reviewed_tree_sha": tree, "test_filters": [test], "scope_extensions": extensions,
+        }
+        path = root / resolve.RESOLUTION_HANDOFF
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        def verify(value):
+            path.write_text(json.dumps(value), encoding="utf-8")
+            original = resolve.git_text
+            def git_text(r, d, *args, **kwargs):
+                if args[:4] == ("diff", "--no-renames", "--name-only", "9" * 40):
+                    return source
+                if args == ("show", DOWNSTREAM + ":scripts/upstream_ownership_policy.json"):
+                    return policy
+                return original(r, d, *args, **kwargs)
+            with patch.object(resolve, "git_text", side_effect=git_text):
+                return resolve.resolution_extensions(root, runner, candidate, paths, head)
+
+        accepted, tests = verify(payload)
+        self.assertEqual({source, docs}, set(accepted))
+        self.assertEqual([test], tests)
+        resolve.validate_resolution_scope(root, paths, [], set(accepted))
+        for field in ("pr_number", "episode_id", "branch", "head_sha", "reviewed_source_sha",
+                      "first_parent_sha", "upstream_sha", "protected_sha", "reviewed_tree_sha"):
+            with self.subTest(field=field):
+                invalid = dict(payload, **{field: "stale"})
+                with self.assertRaises(resolve.Refusal):
+                    verify(invalid)
+        for invalid_extension in (
+            {"path": "server/unrelated.ts", "kind": "upstream", "justification": "Unrelated behavior is not authorized", "tests": [test]},
+            {"path": source, "kind": "documentation", "justification": "Incorrect document category supplied", "tests": [test]},
+            {"path": source, "kind": "upstream", "justification": "short", "tests": [test]},
+            {"path": source, "kind": "upstream", "justification": "An untrusted line\ncan forge output", "tests": [test]},
+            {"path": source, "kind": "upstream", "justification": "Missing required focused regression", "tests": []},
+        ):
+            with self.subTest(extension=invalid_extension):
+                with self.assertRaises(resolve.Refusal):
+                    verify(dict(payload, scope_extensions=[invalid_extension]))
+        candidate.observation["automation_changes"][0]["ownership"] = "DOWNSTREAM-OWNED"
+        with self.assertRaisesRegex(resolve.Refusal, "authenticated incoming"):
+            verify(payload)
+        candidate.observation["automation_changes"][0]["ownership"] = "FOLLOW"
+        candidate.observation["automation_changes"] = []
+        with self.assertRaisesRegex(resolve.Refusal, "authenticated incoming"):
+            verify(payload)
+        candidate.observation["automation_changes"] = [{"path": source, "ownership": "FOLLOW"}]
+        candidate.observation["automation_changes"][0]["old_ownership"] = "DOWNSTREAM-OWNED"
+        with self.assertRaisesRegex(resolve.Refusal, "authenticated incoming"):
+            verify(payload)
+        del candidate.observation["automation_changes"][0]["old_ownership"]
+        with self.assertRaisesRegex(resolve.Refusal, "outside"):
+            resolve.validate_resolution_scope(root, paths + ["server/lib/unrelated.ts"], [], set(accepted))
+        invalid = dict(payload, scope_extensions=[extensions[0], extensions[0]])
+        with self.assertRaisesRegex(resolve.Refusal, "unique changed path"):
+            verify(invalid)
+        invalid = dict(payload, test_filters=[])
+        with self.assertRaisesRegex(resolve.Refusal, "declared tests"):
+            verify(invalid)
+        (root / "unexpected.txt").write_text("untracked", encoding="utf-8")
+        with self.assertRaisesRegex(resolve.Refusal, "untracked"):
+            verify(payload)
+        (root / "unexpected.txt").unlink()
+        (root / source).write_text("unstaged change", encoding="utf-8")
+        with self.assertRaisesRegex(resolve.Refusal, "staged"):
+            verify(payload)
+        subprocess.run(["git", "add", source], cwd=root, check=True)
+        with self.assertRaisesRegex(resolve.Refusal, "tree mismatch"):
+            verify(payload)
+
+    def test_semantic_edit_of_reconciled_path_is_not_exempt(self):
+        root = self.tracked_root({"docs/ledger.md": "main reconciliation\n"})
+        runner = resolve.Runner()
+        head = resolve.git_text(runner, root, "rev-parse", "HEAD")
+        paths = ["docs/ledger.md"]
+        self.assertEqual([], resolve.unresolved_semantic_paths(runner, root, paths, paths, head))
+        (root / paths[0]).write_text("later semantic update\n", encoding="utf-8")
+        subprocess.run(["git", "add", paths[0]], cwd=root, check=True)
+        self.assertEqual(paths, resolve.unresolved_semantic_paths(runner, root, paths, paths, head))
+        with self.assertRaisesRegex(resolve.Refusal, "outside"):
+            resolve.validate_resolution_scope(root, paths, [])
+
+    def test_scope_extension_uses_real_git_range_and_staged_tree(self):
+        source = "server/migration/sqlite/1234567890123-Example.ts"
+        test = "server/lib/Example.test.ts"
+        docs = "docs/UPSTREAM_RESOLUTION_DECISIONS.md"
+        policy = json.dumps({"schemaVersion": 1, "defaultAutomationOwnership": "REVIEW",
+                             "resolutionDocumentationPaths": [docs],
+                             "paths": {docs: "DOWNSTREAM-OWNED"}})
+        root = self.tracked_root({
+            ".gitignore": ".upstream-sync/resolution-handoff.json\n",
+            "scripts/upstream_ownership_policy.json": policy,
+            source: "original\n", test: "test('migration', () => {});\n", docs: "original\n",
+        })
+        runner = resolve.Runner()
+        def git(*args):
+            return resolve.git_text(runner, root, *args)
+        base = git("rev-parse", "HEAD")
+        (root / source).write_text("incoming\n", encoding="utf-8")
+        git("add", source)
+        git("commit", "-m", "upstream fixture")
+        upstream = git("rev-parse", "HEAD")
+        git("switch", "--detach", base)
+        (root / source).write_text("reviewed adaptation\n", encoding="utf-8")
+        (root / docs).write_text("reviewed resolution\n", encoding="utf-8")
+        git("add", source, docs)
+        tree = git("write-tree")
+        candidate = self.candidate(33, "server/other.ts", upstream, downstream=base, head=base)
+        candidate.observation.update({"comparison_baseline": base, "automation_changes": [
+            {"path": source, "ownership": "FOLLOW", "old_ownership": "FOLLOW", "new_ownership": "FOLLOW"},
+        ]})
+        handoff = {"schema_version": 1, "pr_number": 33,
+                   "episode_id": resolve.marker(candidate.pr["body"]),
+                   "branch": candidate.pr["head"]["ref"], "head_sha": base,
+                   "reviewed_source_sha": base, "first_parent_sha": base,
+                   "upstream_sha": upstream, "protected_sha": base,
+                   "reviewed_tree_sha": tree, "test_filters": [test], "scope_extensions": [
+                       {"path": source, "kind": "upstream", "justification": "Preserve actual downstream migration data", "tests": [test]},
+                       {"path": docs, "kind": "documentation", "justification": "Document reviewed integration decisions", "tests": [test]},
+                   ]}
+        path = root / resolve.RESOLUTION_HANDOFF
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(handoff), encoding="utf-8")
+        extensions, tests = resolve.resolution_extensions(root, runner, candidate, [source, docs], base)
+        self.assertEqual({source, docs}, set(extensions))
+        self.assertEqual([test], tests)
+        (root / docs).write_text("different staged tree\n", encoding="utf-8")
+        git("add", docs)
+        with self.assertRaisesRegex(resolve.Refusal, "tree mismatch"):
+            resolve.resolution_extensions(root, runner, candidate, [source, docs], base)
+        (root / "scripts/upstream_ownership_policy.json").write_text(
+            policy.replace('"DOWNSTREAM-OWNED"', '"FOLLOW"'), encoding="utf-8"
+        )
+        git("add", "scripts/upstream_ownership_policy.json")
+        handoff["reviewed_tree_sha"] = git("write-tree")
+        path.write_text(json.dumps(handoff), encoding="utf-8")
+        with self.assertRaisesRegex(resolve.Refusal, "authenticated protected policy"):
+            resolve.resolution_extensions(root, runner, candidate, [source, docs], base)
+        (root / "scripts/upstream_ownership_policy.json").write_text("{invalid", encoding="utf-8")
+        git("add", "scripts/upstream_ownership_policy.json")
+        handoff["reviewed_tree_sha"] = git("write-tree")
+        path.write_text(json.dumps(handoff), encoding="utf-8")
+        with self.assertRaisesRegex(resolve.Refusal, "Cannot authenticate protected"):
+            resolve.resolution_extensions(root, runner, candidate, [source, docs], base)
+
     def test_changed_test_supplies_supplemental_filter_for_unmapped_resource_attention(self):
         test = "src/components/Discover/index.test.tsx"
         root = self.tracked_root({test: "test('discover', () => {});\n"})
@@ -1130,6 +1308,57 @@ class ResolveUpstreamTests(unittest.TestCase):
                   "server/lib/downloadtracker.ts"]),
               patch.object(resolve, "validate_reconciliation_scope", return_value=[])):
             resolve.publication_phase(root, runner, candidate, lambda _: "")
+        self.assertFalse(any(call and call[0] == "powershell" for call in runner.calls))
+
+    def test_scope_extension_changes_after_approval_refuse_before_commit(self):
+        candidate = self.candidate(33, "server/lib/downloadtracker.ts", UPSTREAM)
+        runner = FakeRunner()
+        root = self.tracked_root({
+            "server/lib/downloadtracker.ts": "export {};\n",
+            "server/lib/downloadtracker.test.ts": "test('queue', () => {});\n",
+        })
+        test = "server/lib/downloadtracker.test.ts"
+        entry = {"server/lib/downloadtracker.ts": {
+            "kind": "upstream", "justification": "Review the incoming behavior carefully", "tests": [test],
+        }}
+        paths = ["server/lib/downloadtracker.ts"]
+        with (patch.object(resolve, "verify_local_descendant"),
+              patch.object(resolve, "assert_native_merge_identity"),
+              patch.object(resolve, "resolution_paths", return_value=paths),
+              patch.object(resolve, "validate_reconciliation_scope", return_value=[]),
+              patch.object(resolve, "resolution_extensions", side_effect=[(entry, [test]), ({}, [])]),
+              patch.object(resolve, "git_text", return_value="f" * 40),
+              patch.object(resolve, "open_candidates", return_value=[candidate]),
+              patch.object(resolve, "classify_dependencies", return_value=[candidate]),
+              patch.object(resolve, "commit_native_resolution") as commit):
+            with self.assertRaisesRegex(resolve.Refusal, "changed after approval"):
+                resolve.publication_phase(root, runner, candidate, lambda _: "y")
+            commit.assert_not_called()
+        self.assertFalse(any(call and call[0] == "powershell" for call in runner.calls))
+
+    def test_scope_extension_refuses_commit_tree_drift_before_prepare(self):
+        candidate = self.candidate(33, "server/lib/downloadtracker.ts", UPSTREAM)
+        runner = FakeRunner()
+        root = self.tracked_root({
+            "server/lib/downloadtracker.ts": "export {};\n",
+            "server/lib/downloadtracker.test.ts": "test('queue', () => {});\n",
+        })
+        test = "server/lib/downloadtracker.test.ts"
+        entry = {"server/lib/downloadtracker.ts": {
+            "kind": "upstream", "justification": "Review the incoming behavior carefully", "tests": [test],
+        }}
+        with (patch.object(resolve, "verify_local_descendant"),
+              patch.object(resolve, "assert_native_merge_identity"),
+              patch.object(resolve, "resolution_paths", return_value=["server/lib/downloadtracker.ts"]),
+              patch.object(resolve, "validate_reconciliation_scope", return_value=[]),
+              patch.object(resolve, "resolution_extensions", return_value=(entry, [test])),
+              patch.object(resolve, "git_text", return_value="f" * 40),
+              patch.object(resolve, "open_candidates", return_value=[candidate]),
+              patch.object(resolve, "classify_dependencies", return_value=[candidate]),
+              patch.object(resolve, "authenticate_upstream_history"),
+              patch.object(resolve, "commit_native_resolution", return_value=("d" * 40, "e" * 40))):
+            with self.assertRaisesRegex(resolve.Refusal, "tree changed"):
+                resolve.publication_phase(root, runner, candidate, lambda _: "y")
         self.assertFalse(any(call and call[0] == "powershell" for call in runner.calls))
 
     def test_explicit_yes_rechecks_and_delegates_exact_filters_to_prepare_pr(self):

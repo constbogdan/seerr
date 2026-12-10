@@ -222,6 +222,48 @@ scope. Other untracked files remain subject to scope validation. Neither artifac
 belongs in the committed resolution tree, and ignoring them does not authorize a
 force-add or relax review, ancestry or publication checks.
 
+When a native upstream merge requires a separately approved semantic extension
+beyond the deterministic attention/test scope, the same handoff may include
+`scope_extensions`. Every entry declares `path`, `kind`, a substantive
+`justification`, and nonempty `tests` also present in `test_filters`. An
+`upstream` path must be in both the authenticated classified incoming range and
+the exact upstream Git diff, and must not be downstream-owned. A `documentation`
+path must be designated as resolution documentation in the protected ownership
+policy. Other files are rejected; this is not general permission to edit an
+unrelated downstream path or a substitute for human semantic review.
+
+For an extension, all candidate changes must be staged, with no ordinary
+untracked files. In addition to the normal handoff identity and test fields,
+record `first_parent_sha`, `upstream_sha`, `protected_sha`, and the exact
+`reviewed_tree_sha` from `git write-tree`. The resolver checks those identities,
+the protected policy and tree before showing each justification and test at the
+default-no publication prompt, then rechecks them before publication. A changed
+tree requires a new review. The handoff asserts what was reviewed; it does not
+itself convey operator approval. Existing parent, ancestry, deterministic test
+floor, prepare-pr, hosted validation and independent merge gates still apply.
+Resolution changes made after protected-branch reconciliation are assessed as
+semantic changes even if the same path appeared in the reconciliation.
+
+For example, add these fields to the existing schema-version 1 handoff (use
+the exact authenticated identities and repository test paths for the episode):
+
+```json
+{
+  "first_parent_sha": "<exact native merge HEAD>",
+  "upstream_sha": "<recorded upstream target>",
+  "protected_sha": "<authenticated current downstream-main>",
+  "reviewed_tree_sha": "<exact staged tree>",
+  "scope_extensions": [
+    {
+      "path": "server/path/IncomingChange.ts",
+      "kind": "upstream",
+      "justification": "Explain why the incoming change needs this adaptation",
+      "tests": ["server/path/IncomingChange.test.ts"]
+    }
+  ]
+}
+```
+
 ## Validation and image boundary
 
 Every sync PR targets `downstream-main` and receives authoritative
