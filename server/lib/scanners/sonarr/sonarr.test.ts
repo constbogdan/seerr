@@ -1068,14 +1068,15 @@ describe('Sonarr Scanner', () => {
       settings.sonarr = [];
       settings.radarr = [];
 
-      return requestRepository.save(
+      // Seed an existing historical association without dispatching a new
+      // request to a server that these scan fixtures have not configured yet.
+      const request = await requestRepository.save(
         new MediaRequest({
           type: MediaType.TV,
           status: MediaRequestStatus.APPROVED,
           media,
           requestedBy,
           is4k: false,
-          serverId,
           seasons: [
             new SeasonRequest({
               seasonNumber: 1,
@@ -1084,6 +1085,15 @@ describe('Sonarr Scanner', () => {
           ],
         })
       );
+      await requestRepository
+        .createQueryBuilder()
+        .update(MediaRequest)
+        .set({ serverId })
+        .where('id = :id', { id: request.id })
+        .callListeners(false)
+        .execute();
+      request.serverId = serverId;
+      return request;
     }
 
     // getSeries takes no server argument and is called once per server.

@@ -382,3 +382,29 @@ complete ruleset check. External state must be reauthenticated at publication.
 The protected merge is the v1.0.42 image source. Public artifact verification and
 operator-reported NAS/runtime acceptance are deliberately separated in the
 [package reference](SEERR_DOWNSTREAM_PACKAGE.md#v1042-reference-and-evidence-boundary).
+
+### PR #78 resolution in progress: authenticated scope
+
+This is a local, unpublished candidate for upstream target
+`a60e1da63d94d28c417141ce49eeb25faaaf4b5a`, not an integrated decision. The
+operator directed exclusion of the new Scorecard workflow because it cannot be
+individually disabled before it reaches the default branch. The candidate also
+removes its workflow and action entries from `actions.lock`; other inherited
+workflow decisions remain subject to final review.
+
+The upstream SQLite rollback through the released downstream schema deleted
+related records and cleared media associations in an isolated fixture. A
+separate synthetic regression showed loss of an index and trigger. The proposed
+additive-column migration preserved the exercised objects and relationships in
+those fixtures. Production data, every SQLite version, and PostgreSQL have not
+been validated. The protected resolver's tree-bound scope-extension mechanism
+now admits the justified migration and this decision ledger for review; that
+admission is not publication approval or a substitute for regression tests.
+
+The tentative request reconciliation retains downstream compare-and-set and
+Sonarr-backed season settlement. Available TV seasons alone do not mark a request
+completed; a confirmed missing provider is handled without letting a stale
+approval overwrite the resulting failure. Focused request and scanner tests
+passed locally, but the complete resolver test floor and hosted Full validation
+remain outstanding. Jellyfin 10.10.7 runtime compatibility and production image
+build/authentication have not been established by these local tests.

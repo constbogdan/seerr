@@ -72,7 +72,7 @@ describe('migration/entity schema authority', () => {
       const currentApplied = await current.runMigrations();
       assert.equal(
         currentApplied.at(-1)?.name,
-        'AddSimilarCollections1790000000053'
+        'AddMediaPlexRatingKeys1794666022028'
       );
       assert.deepEqual(
         await current.query(

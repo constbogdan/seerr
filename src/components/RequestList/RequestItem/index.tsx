@@ -388,6 +388,7 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
     try {
       const result = await axios.post(`/api/v1/request/${request.id}/retry`);
       revalidate(result.data);
+      revalidateList();
     } catch {
       addToast(intl.formatMessage(messages.failedretry), {
         autoDismiss: true,

@@ -73,6 +73,7 @@ describe('MediaSubscriber', () => {
       'sendToRadarr',
       async (entity: MediaRequest) => {
         sentStatuses.push(entity.status);
+        return false;
       }
     );
     t.mock.method(MediaRequest, 'sendNotification', async () => undefined);
@@ -89,7 +90,7 @@ describe('MediaSubscriber', () => {
     assert.strictEqual(persisted.status, MediaRequestStatus.COMPLETED);
   });
 
-  it('completes the seasons of a pending tv request when the media becomes available', async (t) => {
+  it('does not complete pending TV seasons from aggregate media availability alone', async (t) => {
     const mediaRepo = getRepository(Media);
     const requestRepo = getRepository(MediaRequest);
 
@@ -129,7 +130,7 @@ describe('MediaSubscriber', () => {
     t.mock.method(
       MediaRequestSubscriber.prototype,
       'sendToSonarr',
-      async () => undefined
+      async () => false
     );
     t.mock.method(MediaRequest, 'sendNotification', async () => undefined);
 
@@ -140,10 +141,10 @@ describe('MediaSubscriber', () => {
     const persisted = await requestRepo.findOneOrFail({
       where: { id: pending.id },
     });
-    assert.strictEqual(persisted.status, MediaRequestStatus.COMPLETED);
+    assert.strictEqual(persisted.status, MediaRequestStatus.APPROVED);
     assert.strictEqual(persisted.seasons.length, 2);
     for (const season of persisted.seasons) {
-      assert.strictEqual(season.status, MediaRequestStatus.COMPLETED);
+      assert.strictEqual(season.status, MediaRequestStatus.APPROVED);
     }
   });
 });
