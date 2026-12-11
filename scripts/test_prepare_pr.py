@@ -1158,6 +1158,45 @@ raise SystemExit(2)
         self.assertIn("Auto-merge: EXCLUDED", result.stdout)
         self.assertFalse(any("--force" in args for args in self.fake_trace("git")))
 
+    def test_published_correction_refuses_when_publication_guard_cannot_authenticate(self):
+        _, _, merge, _ = self.create_native_upstream_merge()
+        (self.root / "file.txt").write_text("correction\n", encoding="utf-8")
+        self.commit_current_worktree("fix: published candidate correction")
+        result = self.prepare(
+            "Guided", "-PublishedCorrectionPr", "63", "-ExpectedRemoteDraftHead", merge,
+            "-TestFilter", "server/lib/upstream.test.ts",
+            env=self.fake_publish_env(remote_sha=merge, pr_mode="upstream_draft", list_head_before=merge),
+            check=False,
+        )
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("authorization reauthentication failed", normalized_native_output(result))
+        self.assertEqual(merge, self.remote_head())
+        self.assertEqual([], self.auto_merge_commands())
+
+    @unittest.skipUnless(os.name == "nt", "Windows command wrapper fixture")
+    def test_published_correction_runs_guard_before_publishing_existing_draft(self):
+        _, _, merge, _ = self.create_native_upstream_merge()
+        (self.root / "file.txt").write_text("correction\n", encoding="utf-8")
+        correction = self.commit_current_worktree("fix: published candidate correction")
+        env = self.fake_publish_env(remote_sha=merge, pr_mode="upstream_draft", list_head_before=merge,
+                                    scenario="published-correction-guard")
+        tool_dir = self.root / ".logs/fake-publish-published-correction-guard/tools"
+        trace = self.root / ".logs/published-guard.txt"
+        (tool_dir / "python.cmd").write_text(
+            '@echo off\r\n'
+            f'echo %* > "{trace}"\r\n'
+            'if "%~3"=="--verify-published-correction" exit /b 0\r\n'
+            'exit /b 1\r\n', encoding="utf-8",
+        )
+        result = self.prepare(
+            "Guided", "-PublishedCorrectionPr", "63", "-ExpectedRemoteDraftHead", merge,
+            "-TestFilter", "server/lib/upstream.test.ts", env=env, check=False,
+        )
+        self.assertEqual(0, result.returncode, normalized_native_output(result))
+        self.assertIn("--verify-published-correction 63", trace.read_text(encoding="utf-8"))
+        self.assertEqual(correction, self.remote_head())
+        self.assertEqual([], self.auto_merge_commands("published-correction-guard"))
+
     def test_preserved_draft_head_accepts_immediate_expected_commit(self):
         remote, current_main, reconciliation, upstream, final, tree = (
             self.create_reconciled_upstream_merge()

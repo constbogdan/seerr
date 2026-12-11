@@ -15,6 +15,7 @@ param(
     [switch]$NonInteractive,
     [switch]$PreserveMergeCommit,
     [switch]$PreserveReconciledUpstreamMerge,
+    [int]$PublishedCorrectionPr = 0,
     [string]$ExpectedRemoteDraftHead,
     [string]$ExpectedOriginalCandidate,
     [string]$ExpectedCurrentMain,
@@ -24,10 +25,10 @@ param(
     [string]$ExpectedMergeTree
 )
 
-if ($PreserveMergeCommit -and $PreserveReconciledUpstreamMerge) {
+if (([int][bool]$PreserveMergeCommit + [int][bool]$PreserveReconciledUpstreamMerge + [int]($PublishedCorrectionPr -gt 0)) -gt 1) {
     throw 'Choose exactly one upstream merge-preservation mode.'
 }
-$preserveUpstreamCommit = $PreserveMergeCommit -or $PreserveReconciledUpstreamMerge
+$preserveUpstreamCommit = $PreserveMergeCommit -or $PreserveReconciledUpstreamMerge -or ($PublishedCorrectionPr -gt 0)
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -840,6 +841,7 @@ function Invoke-LocalChecks([object]$Preflight, [object]$State, [string]$Request
     $updated = @{}
     $State.psobject.Properties | ForEach-Object { $updated[$_.Name] = $_.Value }
     $updated.localCheckLevel = $RequestedLevel
+    $updated.testFilters = @($filters)
     $updated.completedPhase = 'Checked'
     Save-State $updated
     if (-not $script:conciseMode) { Write-Host "Local checks passed for unchanged snapshot $afterSnapshot." }
@@ -934,7 +936,16 @@ function Invoke-Commit([object]$Preflight, [object]$State) {
         Write-Host "Title: $commitTitle"
         Invoke-Git -Arguments @('diff', '--cached', '--stat') | Select-Object -ExpandProperty Output | ForEach-Object { Write-Host $_ }
     }
-    if ($preserveUpstreamCommit) {
+    if ($PublishedCorrectionPr -gt 0) {
+        if (-not $State.committedOnly -or $Preflight.Branch -notlike $config.UpstreamSyncBranchPattern) {
+            throw 'Published corrections require an already committed managed upstream-sync branch.'
+        }
+        $commit = Get-GitText @('rev-parse', 'HEAD')
+        $parents = @((Get-GitText @('show', '-s', '--format=%P', $commit)) -split '\s+' | Where-Object { $_ })
+        if ($parents.Count -ne 1) { throw 'Published correction must be a single-parent commit.' }
+        $commitTitle = Get-GitText @('show', '-s', '--format=%s', 'HEAD')
+        Write-Host 'Preserving reviewed published-candidate correction commit.'
+    } elseif ($preserveUpstreamCommit) {
         if ($Preflight.Branch -notlike $config.UpstreamSyncBranchPattern) { throw '-PreserveMergeCommit is restricted to an upstream-sync branch.' }
         foreach ($identity in @($ExpectedMergeFirstParent, $ExpectedMergeSecondParent, $ExpectedMergeTree)) {
             if ($identity -notmatch '^[0-9a-f]{40}$') { throw 'Preserved merge identity requires exact lowercase 40-character Git object IDs.' }
@@ -1100,7 +1111,8 @@ function Invoke-Publish([object]$Preflight, [object]$State) {
         $beforePullRequests = if ($beforeJson) { @($beforeJson | ConvertFrom-Json) } else { @() }
         if ($beforePullRequests.Count -ne 1) { throw 'Expected exactly one existing Draft PR before preserved merge publication.' }
         if (-not $beforePullRequests[0].isDraft) { throw 'The existing upstream PR is no longer Draft; no push occurred.' }
-        $expectedBeforeHead = if ($PreserveReconciledUpstreamMerge) { $ExpectedRemoteDraftHead } else { $ExpectedMergeFirstParent }
+        $expectedBeforeHead = if ($PublishedCorrectionPr -gt 0 -or $PreserveReconciledUpstreamMerge) { $ExpectedRemoteDraftHead } else { $ExpectedMergeFirstParent }
+        if ($PublishedCorrectionPr -gt 0 -and $expectedBeforeHead -notmatch '^[0-9a-f]{40}$') { throw 'Published correction requires an exact remote Draft head.' }
         if ($beforePullRequests[0].headRefOid -ne $expectedBeforeHead) { throw 'Existing Draft PR moved before publication; no push occurred.' }
     }
     $remoteRef = "refs/heads/$branch"
@@ -1119,9 +1131,35 @@ function Invoke-Publish([object]$Preflight, [object]$State) {
         Invoke-Git -Arguments @('fetch', '--no-tags', $config.OriginRemote, $remoteRef) | Out-Null
         $fastForward = Invoke-Git -Arguments @('merge-base', '--is-ancestor', $remoteCommit, 'HEAD') -AllowFailure
         if ($fastForward.ExitCode -ne 0) { throw 'Remote branch is divergent or ahead; publication would require a force push. Refusing.' }
+        if ($branch -match '^chore/sync-upstream-([0-9a-f]{40})-([0-9a-f]{40})$' -and $PublishedCorrectionPr -le 0) {
+            $recordedUpstream = $Matches[1]
+            $alreadyIntegrated = Invoke-Git -Arguments @('merge-base', '--is-ancestor', $recordedUpstream, $remoteCommit) -AllowFailure
+            if ($alreadyIntegrated.ExitCode -eq 0 -and $remoteCommit -ne (Get-GitText @('rev-parse', 'HEAD'))) {
+                throw 'Corrections to an already-published upstream candidate require operator authorization reauthentication.'
+            }
+            if ($alreadyIntegrated.ExitCode -notin @(0, 1)) { throw 'Could not establish published upstream ancestry.' }
+        }
+        if ($PublishedCorrectionPr -gt 0) {
+            if ($beforePullRequests[0].number -ne $PublishedCorrectionPr) { throw 'Published correction PR identity changed.' }
+            $validatedFilters = @($State.testFilters | Sort-Object -Unique)
+            $requestedFilters = @($TestFilter | Sort-Object -Unique)
+            if (-not $validatedFilters.Count -or (Compare-Object $validatedFilters $requestedFilters)) {
+                throw 'Published correction filters differ from the locally validated test plan.'
+            }
+            $guardFiles = @('scripts/resolve_upstream.py', 'scripts/operator_authorization.py', 'scripts/hosted_upstream.py', 'scripts/seerr_validation_policy.py', 'scripts/seerr_change_classification.py', 'scripts/seerr_repository.py', 'scripts/prepare-pr.ps1')
+            $guardDiff = Get-GitText (@('diff', '--name-only', $liveBaseCommit, 'HEAD', '--') + $guardFiles)
+            if ($guardDiff) { throw 'Published correction authentication tooling differs from the protected baseline.' }
+            $python = Get-Command python -ErrorAction SilentlyContinue
+            if (-not $python) { throw 'Python is required to reauthenticate published correction authorization.' }
+            $verificationArgs = @('-B', (Join-Path $repoRoot 'scripts/resolve_upstream.py'), '--verify-published-correction', "$PublishedCorrectionPr")
+            foreach ($filter in $TestFilter) { $verificationArgs += @('--verified-test-filter', $filter) }
+            & $python.Source @verificationArgs
+            if ($LASTEXITCODE -ne 0) { throw 'Published correction authorization reauthentication failed; no push occurred.' }
+        }
         $pushResult = Invoke-Git -Arguments @('push', $config.OriginRemote, $branch)
         if (-not $script:conciseMode) { $pushResult.Output | ForEach-Object { Write-Host $_ } }
     } else {
+        if ($PublishedCorrectionPr -gt 0) { throw 'Published correction requires an existing managed Draft branch.' }
         $pushResult = Invoke-Git -Arguments @('push', '-u', $config.OriginRemote, $branch)
         if (-not $script:conciseMode) { $pushResult.Output | ForEach-Object { Write-Host $_ } }
     }
