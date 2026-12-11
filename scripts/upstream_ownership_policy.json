@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "defaultAutomationOwnership": "REVIEW",
+  "resolutionDocumentationPaths": ["docs/UPSTREAM_RESOLUTION_DECISIONS.md"],
   "paths": {
     ".gitignore": "REVIEW",
     ".github/workflows/downstream-image.yml": "DOWNSTREAM-OWNED",
