@@ -181,6 +181,363 @@ class FakeRunner:
 
 
 class ResolveUpstreamTests(unittest.TestCase):
+    def test_published_tests_can_be_verified_from_git_without_checkout(self):
+        runner = FakeRunner()
+        with patch.object(runner, "run", return_value=resolve.Result(
+                "100644 blob " + "a" * 40 + "\tserver/lib/new.test.ts\n", "", 0)):
+            self.assertTrue(resolve.tree_test_exists(runner, Path("."), CANDIDATE, "server/lib/new.test.ts"))
+            self.assertFalse(resolve.tree_test_exists(runner, Path("."), CANDIDATE, "server/../secret.test.ts"))
+            self.assertFalse(resolve.tree_test_exists(runner, Path("."), CANDIDATE, "server/lib/other.test.ts"))
+        with patch.object(resolve, "tree_test_exists", return_value=True):
+            with self.assertRaises(resolve.Refusal):
+                resolve.validate_tree_scope(runner, Path("."), CANDIDATE,
+                                            ["server/lib/unrelated.ts"], [], set())
+
+    def test_published_candidate_scope_and_test_floor_are_checked_before_admission(self):
+        runner = FakeRunner()
+        candidate = resolve.Candidate(runner.pr(), runner.observation(), {})
+        first, tree = "1" * 40, "2" * 40
+        record = {
+            "candidate_commit": CANDIDATE, "protected_head": DOWNSTREAM,
+            "required_tests": ["server/lib/downloadtracker.test.ts"],
+            "semantic_extensions": [{"path": "server/lib/downloadtracker.ts", "kind": "upstream",
+                                     "justification": "Preserve the downstream behavior safely",
+                                     "required_tests": ["server/lib/downloadtracker.test.ts"]}],
+        }
+        policy = {"schemaVersion": 1, "defaultAutomationOwnership": "REVIEW", "paths": {}}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".upstream-sync").mkdir()
+            (root / resolve.RESOLUTION_HANDOFF).write_text(json.dumps({
+                "published": {"comment_id": 9, "record": record}
+            }), encoding="utf-8")
+            def git(r, p, *args, **kwargs):
+                if args == ("rev-parse", "FETCH_HEAD"):
+                    return CANDIDATE
+                if args[0] == "diff":
+                    return "server/lib/downloadtracker.ts"
+                if args[0] == "show":
+                    return json.dumps(policy)
+                raise AssertionError(args)
+            with patch.object(resolve, "git_text", side_effect=git), \
+                 patch.object(resolve, "is_ancestor", return_value=True), \
+                 patch.object(resolve, "json_output", return_value={
+                     "id": 456, "path": resolve.UPSTREAM_WORKFLOW_PATH,
+                     "head_branch": resolve.BASE_BRANCH, "head_sha": DOWNSTREAM,
+                     "event": "workflow_dispatch", "status": "completed", "conclusion": "success",
+                     "run_attempt": 1, "repository": {"full_name": runner.repository}}), \
+                 patch.object(resolve, "authenticate_published_merge_graph", return_value=first), \
+                 patch.object(resolve.operator_authorization, "authenticate", return_value={"comment_id": 9}), \
+                 patch.object(resolve, "validate_tree_filters"), \
+                 patch.object(resolve, "derive_tree_filters", return_value=["server/lib/downloadtracker.test.ts"]), \
+                 patch.object(resolve, "validate_tree_scope"):
+                proof = resolve.authenticate_published_candidate(runner, root, candidate, DOWNSTREAM)
+                self.assertIn("server/lib/downloadtracker.ts", proof["extensions"])
+                record["required_tests"] = []
+                (root / resolve.RESOLUTION_HANDOFF).write_text(json.dumps({
+                    "published": {"comment_id": 9, "record": record}
+                }), encoding="utf-8")
+                with self.assertRaises(resolve.Refusal):
+                    resolve.authenticate_published_candidate(runner, root, candidate, DOWNSTREAM)
+
+    def test_published_candidate_accepts_only_complete_authorized_correction_chain(self):
+        runner = FakeRunner()
+        pr = runner.pr()
+        correction_commit = "3" * 40
+        pr["head"]["sha"] = correction_commit
+        candidate = resolve.Candidate(pr, runner.observation(), {})
+        tests = ["server/lib/downloadtracker.test.ts"]
+        published = {"candidate_commit": CANDIDATE, "protected_head": DOWNSTREAM,
+                     "observed_pr_head": CANDIDATE, "required_tests": tests, "semantic_extensions": []}
+        prior = {"action": "authorize", "pr_number": 33, "episode_id": EPISODE,
+                 "managed_branch": BRANCH, "protected_ref": "refs/heads/downstream-main",
+                 "protected_head": DOWNSTREAM, "upstream_target": UPSTREAM,
+                 "candidate_kind": "correction", "observed_pr_head": CANDIDATE,
+                 "candidate_parents": [CANDIDATE], "candidate_commit": None,
+                 "candidate_tree": "4" * 40, "prior_authorization_comment_id": 9,
+                 "required_tests": tests, "semantic_extensions": []}
+        handoff = {"published": {"comment_id": 9, "record": published},
+                   "prior_corrections": [{"comment_id": 10, "record": prior, "commit": correction_commit}]}
+        policy = {"schemaVersion": 1, "defaultAutomationOwnership": "REVIEW", "paths": {}}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".upstream-sync").mkdir()
+            path = root / resolve.RESOLUTION_HANDOFF
+            path.write_text(json.dumps(handoff), encoding="utf-8")
+            def git(r, p, *args, **kwargs):
+                if args == ("rev-parse", "FETCH_HEAD"):
+                    return correction_commit
+                if args == ("show", "-s", "--format=%P", correction_commit):
+                    return CANDIDATE
+                if args == ("rev-parse", correction_commit + "^{tree}"):
+                    return "4" * 40
+                if args[0] == "diff":
+                    return "server/lib/downloadtracker.ts"
+                if args[0] == "show":
+                    return json.dumps(policy)
+                raise AssertionError(args)
+            with patch.object(resolve, "git_text", side_effect=git), \
+                 patch.object(resolve, "is_ancestor", return_value=True), \
+                 patch.object(resolve, "json_output", return_value={
+                     "id": 456, "path": resolve.UPSTREAM_WORKFLOW_PATH,
+                     "head_branch": resolve.BASE_BRANCH, "head_sha": DOWNSTREAM,
+                     "event": "workflow_dispatch", "status": "completed", "conclusion": "success",
+                     "run_attempt": 1, "repository": {"full_name": runner.repository}}), \
+                 patch.object(resolve, "authenticate_published_merge_graph", return_value="1" * 40), \
+                 patch.object(resolve.operator_authorization, "authenticate", side_effect=lambda r, p, repo, prn, cid, rec: {"comment_id": cid}), \
+                 patch.object(resolve, "validate_tree_filters"), \
+                 patch.object(resolve, "derive_tree_filters", return_value=tests), \
+                 patch.object(resolve, "validate_tree_scope"):
+                self.assertEqual(resolve.authenticate_published_candidate(runner, root, candidate, DOWNSTREAM)
+                                 ["snapshot"]["comment_id"], 10)
+                prior["prior_authorization_comment_id"] = 8
+                path.write_text(json.dumps(handoff), encoding="utf-8")
+                with self.assertRaises(resolve.Refusal):
+                    resolve.authenticate_published_candidate(runner, root, candidate, DOWNSTREAM)
+
+    def test_dependency_classification_accepts_only_authenticated_published_proof(self):
+        runner = FakeRunner()
+        candidate = resolve.Candidate(runner.pr(), runner.observation(), {})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".upstream-sync").mkdir()
+            (root / resolve.RESOLUTION_HANDOFF).write_text(json.dumps({
+                "published": {"record": {"pr_number": 33}}
+            }), encoding="utf-8")
+            with patch.object(resolve, "is_ancestor", return_value=False), \
+                 patch.object(resolve, "authenticate_published_candidate", return_value={"ok": True}):
+                result = resolve.classify_dependencies(runner, root, [candidate])
+                self.assertEqual(result[0].state, "Ready for published correction")
+            candidate.state = "Independent"
+            with patch.object(resolve, "is_ancestor", return_value=False), \
+                 patch.object(resolve, "authenticate_published_candidate", side_effect=resolve.Refusal("revoked")):
+                result = resolve.classify_dependencies(runner, root, [candidate])
+                self.assertEqual(result[0].state, "Dependency ambiguous")
+
+    def test_published_correction_requires_fresh_matching_authorization_before_commit(self):
+        runner = FakeRunner()
+        candidate = resolve.Candidate(runner.pr(), runner.observation(), {},
+                                      state="Ready for published correction",
+                                      current_main="1" * 40,
+                                      published_proof={"snapshot": {"comment_id": 9}})
+        initial = {"tree": "2" * 40, "paths": ["server/lib/downloadtracker.ts"],
+                   "filters": ["server/lib/downloadtracker.test.ts"],
+                   "snapshot": {"comment_id": 10}, "record": {}}
+        drifted = dict(initial, tree="3" * 40)
+        with patch.object(resolve, "git_text", side_effect=lambda r, p, *a, **k: CANDIDATE if a == ("rev-parse", "HEAD") else ""), \
+             patch.object(resolve, "is_ancestor", return_value=True), \
+             patch.object(Path, "read_text", return_value=json.dumps({"correction": {"record": {"candidate_parents": [CANDIDATE]}}})), \
+             patch.object(resolve, "verify_local_descendant"), \
+             patch.object(resolve, "open_candidates", return_value=[candidate]), \
+             patch.object(resolve, "classify_dependencies", return_value=[candidate]), \
+             patch.object(resolve, "authenticate_correction", side_effect=[initial, drifted]):
+            with self.assertRaises(resolve.Refusal):
+                resolve.publication_phase_correction(Path("."), runner, candidate, input_fn=lambda _: "y")
+        self.assertFalse(any(call[:2] == ["git", "commit"] for call in runner.calls))
+
+    def test_published_correction_runs_full_recheck_before_preserved_prepare(self):
+        runner = FakeRunner()
+        candidate = resolve.Candidate(runner.pr(), runner.observation(), {},
+                                      state="Ready for published correction",
+                                      current_main="1" * 40,
+                                      published_proof={"snapshot": {"comment_id": 9}})
+        review = {"tree": "2" * 40, "paths": ["server/lib/downloadtracker.ts"],
+                  "filters": ["server/lib/downloadtracker.test.ts"],
+                  "snapshot": {"comment_id": 10}, "record": {}}
+        class CaptureRunner(FakeRunner):
+            def run(self, args, *, cwd, check=True):
+                self.calls.append(args)
+                return resolve.Result("", "", 0)
+        runner = CaptureRunner()
+        with patch.object(resolve, "git_text", side_effect=lambda r, p, *a, **k: CANDIDATE if a == ("rev-parse", "HEAD") else ""), \
+             patch.object(resolve, "is_ancestor", return_value=True), \
+             patch.object(Path, "read_text", return_value=json.dumps({"correction": {"record": {"candidate_parents": [CANDIDATE]}}})), \
+             patch.object(resolve, "verify_local_descendant"), \
+             patch.object(resolve, "open_candidates", return_value=[candidate]), \
+             patch.object(resolve, "classify_dependencies", return_value=[candidate]), \
+             patch.object(resolve, "authenticate_correction", return_value=review) as check, \
+             patch.object(resolve, "prepare_command", return_value=["prepare"]):
+            resolve.publication_phase_correction(Path("."), runner, candidate, input_fn=lambda _: "y")
+            self.assertEqual(check.call_count, 3)
+            self.assertTrue(check.call_args.kwargs["committed"])
+        self.assertIn(["git", "commit", "-m", "fix: correct managed upstream candidate"], runner.calls)
+        self.assertIn(["prepare"], runner.calls)
+
+    def test_staged_correction_binds_prior_record_tree_and_test_floor(self):
+        runner = FakeRunner()
+        pr = runner.pr()
+        candidate = resolve.Candidate(pr, runner.observation(), {},
+                                      current_main=DOWNSTREAM,
+                                      published_proof={"snapshot": {"comment_id": 9}, "extensions": {},
+                                                       "required_tests": ["server/lib/downloadtracker.test.ts"]})
+        record = {
+            "action": "authorize", "pr_number": 33, "episode_id": EPISODE,
+            "managed_branch": BRANCH, "protected_ref": "refs/heads/downstream-main",
+            "protected_head": DOWNSTREAM, "observed_pr_head": CANDIDATE,
+            "upstream_target": UPSTREAM, "candidate_kind": "correction",
+            "candidate_tree": "f" * 40, "candidate_commit": None,
+            "candidate_parents": [CANDIDATE], "prior_authorization_comment_id": 9,
+            "required_tests": ["server/lib/downloadtracker.test.ts"], "semantic_extensions": [],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".upstream-sync").mkdir()
+            (root / resolve.RESOLUTION_HANDOFF).write_text(json.dumps({
+                "correction": {"comment_id": 10, "record": record}
+            }), encoding="utf-8")
+            def git(r, p, *args, **kwargs):
+                if args == ("rev-parse", "HEAD"):
+                    return CANDIDATE
+                if args == ("write-tree",):
+                    return "f" * 40
+                if args[:4] == ("diff", "--cached", "--no-renames", "--name-only"):
+                    return "server/lib/downloadtracker.ts"
+                return ""
+            with patch.object(resolve, "git_text", side_effect=git), \
+                 patch.object(resolve, "is_ancestor", return_value=True), \
+                 patch.object(resolve.operator_authorization, "authenticate", return_value={"comment_id": 10}), \
+                 patch.object(resolve, "validate_authorized_extensions", return_value={}), \
+                 patch.object(resolve, "validate_resolution_scope"), \
+                 patch.object(resolve, "validate_filter_targets"), \
+                 patch.object(resolve, "derive_filters", return_value=["server/lib/downloadtracker.test.ts"]):
+                self.assertEqual(resolve.authenticate_correction(runner, root, candidate)["tree"], "f" * 40)
+                record["prior_authorization_comment_id"] = 8
+                (root / resolve.RESOLUTION_HANDOFF).write_text(json.dumps({
+                    "correction": {"comment_id": 10, "record": record}
+                }), encoding="utf-8")
+                with self.assertRaises(resolve.Refusal):
+                    resolve.authenticate_correction(runner, root, candidate)
+
+    def test_correction_lifecycle_rejects_operator_edit_at_publication(self):
+        runner = FakeRunner()
+        candidate = resolve.Candidate(runner.pr(), runner.observation(), {}, current_main=DOWNSTREAM,
+                                      published_proof={"snapshot": {"comment_id": 9}, "extensions": {},
+                                                       "required_tests": ["server/lib/downloadtracker.test.ts"]})
+        repo = runner.repository
+        record = {
+            "action": "authorize", "repository_id": 1, "repository_full_name": repo,
+            "pr_number": 33, "episode_id": EPISODE, "protected_ref": "refs/heads/downstream-main",
+            "protected_head": DOWNSTREAM, "managed_branch": BRANCH, "observed_pr_head": CANDIDATE,
+            "upstream_target": UPSTREAM, "candidate_kind": "correction", "candidate_commit": None,
+            "candidate_tree": "f" * 40, "candidate_parents": [CANDIDATE],
+            "prior_authorization_comment_id": 9, "semantic_extensions": [],
+            "required_tests": ["server/lib/downloadtracker.test.ts"],
+        }
+        comment = {"id": 10, "node_id": "node10", "user": {"id": 1, "login": "owner", "type": "User"},
+                   "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                   "issue_url": f"https://api.github.com/repos/{repo}/issues/33",
+                   "body": resolve.operator_authorization.MARKER + "\n" + json.dumps(record)}
+        class ApiRunner(FakeRunner):
+            def run(self, args, *, cwd, check=True):
+                if args[:4] == ["git", "rev-parse", "--git-path", "seerr-operator-controls.json"]:
+                    return resolve.Result(str(cwd / "controls.json"), "", 0)
+                if args[:3] == ["gh", "api", "graphql"]:
+                    return resolve.Result(json.dumps({"data": {"node": {"id": "node10", "body": comment["body"],
+                                                                          "lastEditedAt": None}}}), "", 0)
+                if args[:2] == ["gh", "api"]:
+                    endpoint = args[-1]
+                    response = {
+                        f"repos/{repo}": {"id": 1, "full_name": repo, "owner": {"id": 1, "type": "User"}},
+                        "users/owner": {"id": 1, "login": "owner", "type": "User"},
+                        f"repos/{repo}/issues/comments/10": comment,
+                        f"repos/{repo}/issues/33/comments?per_page=100": [[comment]],
+                    }
+                    return resolve.Result(json.dumps(response[endpoint]), "", 0)
+                return super().run(args, cwd=cwd, check=check)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".upstream-sync").mkdir()
+            (root / resolve.RESOLUTION_HANDOFF).write_text(json.dumps({
+                "correction": {"comment_id": 10, "record": record}
+            }), encoding="utf-8")
+            def git(r, p, *args, **kwargs):
+                if args == ("rev-parse", "HEAD"):
+                    return CANDIDATE
+                if args == ("write-tree",):
+                    return "f" * 40
+                if args[:4] == ("diff", "--cached", "--no-renames", "--name-only"):
+                    return "server/lib/downloadtracker.ts"
+                return ""
+            with patch.object(resolve, "git_text", side_effect=git), \
+                 patch.object(resolve, "is_ancestor", return_value=True), \
+                 patch.object(resolve, "validate_authorized_extensions", return_value={}), \
+                 patch.object(resolve, "validate_resolution_scope"), \
+                 patch.object(resolve, "validate_filter_targets"), \
+                 patch.object(resolve, "derive_filters", return_value=["server/lib/downloadtracker.test.ts"]):
+                resolve.authenticate_correction(ApiRunner(), root, candidate)
+                comment["updated_at"] = "2026-01-02T00:00:00Z"
+                with self.assertRaises(resolve.Refusal):
+                    resolve.authenticate_correction(ApiRunner(), root, candidate)
+
+    def test_published_merge_graph_authenticates_ordered_reconciliation(self):
+        runner = FakeRunner()
+        pr = runner.pr()
+        upstream, main, previous, merge, reconciled, tree = (
+            UPSTREAM, "1" * 40, CANDIDATE, "2" * 40, "3" * 40, "4" * 40
+        )
+        pr["head"]["sha"] = merge
+        candidate = resolve.Candidate(pr, runner.observation(), {})
+        record = {
+            "action": "authorize", "pr_number": 33, "episode_id": EPISODE,
+            "managed_branch": BRANCH, "protected_ref": "refs/heads/downstream-main",
+            "protected_head": main, "upstream_target": upstream,
+            "candidate_kind": "published_merge", "candidate_commit": merge,
+            "candidate_tree": tree, "candidate_parents": [reconciled, upstream],
+            "observed_pr_head": previous,
+        }
+        outputs = {
+            ("rev-parse", "FETCH_HEAD"): merge,
+            ("show", "-s", "--format=%P", merge): f"{reconciled} {upstream}",
+            ("rev-parse", merge + "^{tree}"): tree,
+            ("show", "-s", "--format=%P", reconciled): f"{previous} {main}",
+        }
+        with patch.object(resolve, "git_text", side_effect=lambda r, root, *args, **kw: outputs[args]), \
+             patch.object(resolve, "validate_observation") as observed, \
+             patch.object(resolve, "blocked_context"), \
+             patch.object(resolve, "validate_draft_extension_scope"), \
+             patch.object(resolve, "load_current_reuse_observation"), \
+             patch.object(resolve, "validate_reconciliation_scope"), \
+             patch.object(resolve, "authenticate_upstream_history"):
+            self.assertEqual(resolve.authenticate_published_merge_graph(
+                runner, Path("."), candidate, main, record), reconciled)
+            self.assertEqual(observed.call_args.args[1]["head"]["sha"], previous)
+            for field, wrong in (("candidate_tree", "5" * 40), ("episode_id", "7" * 64),
+                                 ("candidate_parents", [upstream, reconciled]),
+                                 ("protected_head", "6" * 40), ("upstream_target", "8" * 40)):
+                original = record[field]
+                record[field] = wrong
+                with self.subTest(field=field), self.assertRaises(resolve.Refusal):
+                    resolve.authenticate_published_merge_graph(runner, Path("."), candidate, main, record)
+                record[field] = original
+            outputs[("show", "-s", "--format=%P", reconciled)] = f"{main} {previous}"
+            with self.assertRaises(resolve.Refusal):
+                resolve.authenticate_published_merge_graph(runner, Path("."), candidate, main, record)
+
+    def test_published_clean_native_candidate_reuses_original_hosted_identity(self):
+        runner = FakeRunner()
+        observation = runner.observation()
+        observation["conflict_paths"] = []
+        pr = runner.pr()
+        candidate = resolve.Candidate(pr, observation, {})
+        record = {
+            "action": "authorize", "pr_number": 33, "episode_id": EPISODE,
+            "managed_branch": BRANCH, "protected_ref": "refs/heads/downstream-main",
+            "protected_head": DOWNSTREAM, "upstream_target": UPSTREAM,
+            "candidate_kind": "published_merge", "candidate_commit": CANDIDATE,
+            "candidate_tree": "f" * 40, "candidate_parents": [DOWNSTREAM, UPSTREAM],
+            "observed_pr_head": CANDIDATE,
+        }
+        outputs = {("show", "-s", "--format=%P", CANDIDATE): f"{DOWNSTREAM} {UPSTREAM}",
+                   ("rev-parse", CANDIDATE + "^{tree}"): "f" * 40}
+        with patch.object(resolve, "git_text", side_effect=lambda r, root, *args, **kw: outputs[args]), \
+             patch.object(resolve, "validate_observation"), \
+             patch.object(resolve, "authenticate_upstream_history"):
+            self.assertEqual(resolve.authenticate_published_merge_graph(
+                runner, Path("."), candidate, DOWNSTREAM, record), DOWNSTREAM)
+            record["candidate_tree"] = "9" * 40
+            with self.assertRaises(resolve.Refusal):
+                resolve.authenticate_published_merge_graph(runner, Path("."), candidate, DOWNSTREAM, record)
+
     def root(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

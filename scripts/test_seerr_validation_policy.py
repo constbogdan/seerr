@@ -55,6 +55,7 @@ class ValidationPolicyTest(unittest.TestCase):
             ("scripts/seerr_validation_policy.py", ["test_seerr_validation_policy.py"]),
             ("scripts/seerr_repository.py", ["test_seerr_repository.py"]),
             ("scripts/resolve_upstream.py", ["test_resolve_upstream.py"]),
+            ("scripts/operator_authorization.py", ["test_operator_authorization.py"]),
             ("scripts/seerr_downstream_release.py", ["test_seerr_downstream_release.py"]),
             ("scripts/test_prepare_pr.py", []),
             ("scripts/hosted_upstream.py", []),
@@ -113,6 +114,13 @@ class ValidationPolicyTest(unittest.TestCase):
         self.assertFalse(resolver["releaseRequired"])
         self.assertEqual(policy.FULL, resolver["validationMode"])
         self.assertEqual("test_resolve_upstream.py", resolver["offlineTestPattern"])
+
+        authorization = policy.plan_paths(["scripts/operator_authorization.py"])
+        self.assertEqual("tooling-only", authorization["releaseRelevance"])
+        self.assertEqual("high", authorization["validationRisk"])
+        self.assertFalse(authorization["releaseRequired"])
+        self.assertEqual(policy.FULL, authorization["validationMode"])
+        self.assertEqual("test_operator_authorization.py", authorization["offlineTestPattern"])
 
         runner = policy.plan_paths(["scripts/run_offline_tests.py"])
         self.assertEqual("tooling-only", runner["releaseRelevance"])

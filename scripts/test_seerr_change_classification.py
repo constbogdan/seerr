@@ -84,6 +84,11 @@ class ClassificationTests(unittest.TestCase):
                 classification.HIGH,
                 False,
             ),
+            "scripts/operator_authorization.py": (
+                classification.TOOLING_ONLY,
+                classification.HIGH,
+                False,
+            ),
             "scripts/run_offline_tests.py": (
                 classification.TOOLING_ONLY,
                 classification.HIGH,
