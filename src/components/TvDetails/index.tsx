@@ -44,7 +44,10 @@ import globalMessages from '@app/i18n/globalMessages';
 import ErrorPage from '@app/pages/_error';
 import { sortCrewPriority } from '@app/utils/creditHelpers';
 import defineMessages from '@app/utils/defineMessages';
-import { getMediaRefreshInterval } from '@app/utils/refreshIntervalHelper';
+import {
+  getMediaRefreshInterval,
+  mediaRefreshInterval,
+} from '@app/utils/refreshIntervalHelper';
 import {
   Disclosure,
   DisclosureButton,
@@ -68,7 +71,7 @@ import {
   MediaStatus,
   MediaType,
 } from '@server/constants/media';
-import { MediaServerType } from '@server/constants/server';
+import { MediaServerType, ServerType } from '@server/constants/server';
 import type { TvDetails as TvDetailsType } from '@server/models/Tv';
 import type { Crew } from '@server/models/common';
 import axios from 'axios';
@@ -150,6 +153,10 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
     userId: user?.id,
   });
   const watchlistMutation = useDetailsWatchlistMutation(watchlistIdentity);
+  const sawDownload = useMemo(
+    () => ({ current: false }),
+    [routeTvId, user?.id]
+  );
 
   const {
     data,
@@ -164,11 +171,16 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
       fallbackData: tv?.id === routeTvId ? tv : undefined,
       // An unchanged fresh response is still a new byte-activity observation.
       compare: Object.is,
-      refreshInterval: (latest) =>
-        getMediaRefreshInterval(
-          (latest ?? (tv?.id === routeTvId ? tv : undefined))?.mediaInfo,
+      refreshInterval: (latest) => {
+        const media = (latest ?? (tv?.id === routeTvId ? tv : undefined))
+          ?.mediaInfo;
+        const upstreamInterval = mediaRefreshInterval(
+          media,
+          sawDownload,
           15000
-        ),
+        );
+        return getMediaRefreshInterval(media, 15000) || upstreamInterval;
+      },
     }
   );
 
@@ -184,10 +196,14 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
   useEffect(() => {
     if (router.query.manage === '1') {
       setShowManager(true);
-      router.replace({
-        pathname: router.pathname,
-        query: { tvId: router.query.tvId },
-      });
+      router.replace(
+        {
+          pathname: router.pathname,
+          query: { tvId: router.query.tvId },
+        },
+        undefined,
+        { shallow: true }
+      );
     }
   }, [router, router.query.manage]);
 
@@ -376,26 +392,38 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
 
   function getAvailableMediaServerName() {
     if (settings.currentSettings.mediaServerType === MediaServerType.EMBY) {
-      return intl.formatMessage(messages.play, { mediaServerName: 'Emby' });
+      return intl.formatMessage(messages.play, {
+        mediaServerName: ServerType.EMBY,
+      });
     }
 
     if (settings.currentSettings.mediaServerType === MediaServerType.PLEX) {
-      return intl.formatMessage(messages.play, { mediaServerName: 'Plex' });
+      return intl.formatMessage(messages.play, {
+        mediaServerName: ServerType.PLEX,
+      });
     }
 
-    return intl.formatMessage(messages.play, { mediaServerName: 'Jellyfin' });
+    return intl.formatMessage(messages.play, {
+      mediaServerName: ServerType.JELLYFIN,
+    });
   }
 
   function getAvailable4kMediaServerName() {
     if (settings.currentSettings.mediaServerType === MediaServerType.EMBY) {
-      return intl.formatMessage(messages.play, { mediaServerName: 'Emby' });
+      return intl.formatMessage(messages.play4k, {
+        mediaServerName: ServerType.EMBY,
+      });
     }
 
     if (settings.currentSettings.mediaServerType === MediaServerType.PLEX) {
-      return intl.formatMessage(messages.play4k, { mediaServerName: 'Plex' });
+      return intl.formatMessage(messages.play4k, {
+        mediaServerName: ServerType.PLEX,
+      });
     }
 
-    return intl.formatMessage(messages.play, { mediaServerName: 'Jellyfin' });
+    return intl.formatMessage(messages.play4k, {
+      mediaServerName: ServerType.JELLYFIN,
+    });
   }
 
   const onClickWatchlistBtn = async (): Promise<void> => {
@@ -595,10 +623,14 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
         mediaType="tv"
         onClose={() => {
           setShowManager(false);
-          router.replace({
-            pathname: router.pathname,
-            query: { tvId: router.query.tvId },
-          });
+          router.replace(
+            {
+              pathname: router.pathname,
+              query: { tvId: router.query.tvId },
+            },
+            undefined,
+            { shallow: true }
+          );
         }}
         revalidate={() => revalidate()}
         show={showManager}

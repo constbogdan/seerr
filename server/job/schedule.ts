@@ -458,6 +458,7 @@ const loadJobs = async (): Promise<void> => {
         });
         // Clean TMDB image cache
         ImageProxy.clearCache('tmdb');
+        ImageProxy.clearCache('tvdb');
 
         // Clean users avatar image cache
         ImageProxy.clearCache('avatar');

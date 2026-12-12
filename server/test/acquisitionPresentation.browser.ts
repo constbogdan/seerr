@@ -44,7 +44,7 @@ it(
     );
     const hooks = Object.keys(acquisitionSurfaces)
       .map((surface) =>
-        acquisitionHookSource(surface as keyof typeof acquisitionSurfaces)
+        acquisitionHookSource(surface as keyof typeof acquisitionSurfaces, true)
       )
       .join('\n');
     const entry = ts.transpileModule(
@@ -56,7 +56,7 @@ it(
     import axios from 'axios';
     import StatusBadge from '@app/components/StatusBadge';
     import DownloadBlock from '@app/components/DownloadBlock';
-    import { getRequestRefreshInterval, getMediaRefreshInterval, getRequestDownloadStatus } from '@app/utils/refreshIntervalHelper';
+    import { getRequestRefreshInterval, getMediaRefreshInterval, getRequestDownloadStatus, mediaRefreshInterval } from '@app/utils/refreshIntervalHelper';
     ${hooks}
     const hooks = { RequestCard, RequestItem, MovieDetails, TvDetails };
     window.fixtureErrors ??= [];
@@ -68,12 +68,13 @@ it(
       media: { status: 5, downloadStatus: [] }
     };
     function Probe({ surface }) {
+      const sawDownload = React.useRef(false);
       const request = surface === 'RequestItem' ? { ...parent, id: 72, seasons: [{seasonNumber: 2, status: 5}] } : parent;
       const { data, isValidating } = hooks[surface]({
         request, movie: { id: 200, mediaInfo: parent.media }, tv: { id: 200, mediaInfo: parent.media },
         routeMovieId: 200, routeTvId: 200,
         detailsCacheKey: ['/api/v1/' + (surface === 'MovieDetails' ? 'movie' : 'tv') + '/200', 'synthetic-user'],
-        useSWR, axios, getRequestRefreshInterval, getMediaRefreshInterval
+        useSWR, useEffect: React.useEffect, axios, getRequestRefreshInterval, getMediaRefreshInterval, mediaRefreshInterval, sawDownload
       });
       const media = data?.media ?? data?.mediaInfo;
       const rows = getRequestDownloadStatus(media?.downloadStatus,

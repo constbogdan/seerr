@@ -1,13 +1,11 @@
-FROM node:22.23.4-alpine3.23@sha256:206878a60dc7014193f418ab9259b6110c15fbd514b3044a267be706509944e4 AS base
+FROM dhi.io/node:22-alpine3.24-dev@sha256:31a9f092cdf2d7e2eddebf5d80494341daa7efe344f6f5aebce01a5b19ad9944 AS base
 ARG SOURCE_DATE_EPOCH
-ARG TARGETPLATFORM
-ENV TARGETPLATFORM=${TARGETPLATFORM:-linux/amd64}
 
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
 RUN corepack enable
 
-COPY . ./app
+COPY . /app
 WORKDIR /app
 
 FROM base AS prod-deps
@@ -23,20 +21,11 @@ FROM base AS build
 ARG COMMIT_TAG
 ENV COMMIT_TAG=${COMMIT_TAG}
 
-RUN \
-  case "${TARGETPLATFORM}" in \
-  'linux/arm64' | 'linux/arm/v7') \
-  apk update && \
-  apk add --no-cache python3 make g++ gcc libc6-compat bash && \
-  npm install --global node-gyp \
-  ;; \
-  esac
-
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store CYPRESS_INSTALL_BINARY=0 pnpm install --frozen-lockfile
 
 RUN pnpm build
 
-FROM node:22.23.4-alpine3.23@sha256:206878a60dc7014193f418ab9259b6110c15fbd514b3044a267be706509944e4
+FROM dhi.io/node:22-alpine3.24-dev@sha256:31a9f092cdf2d7e2eddebf5d80494341daa7efe344f6f5aebce01a5b19ad9944
 ARG SOURCE_DATE_EPOCH
 ARG COMMIT_TAG
 ARG BUILD_VERSION
@@ -44,7 +33,7 @@ ARG BUILD_CHANNEL
 ENV NODE_ENV=production
 ENV COMMIT_TAG=${COMMIT_TAG}
 
-RUN apk add --no-cache tzdata
+RUN apk add --no-cache tzdata && chown node:node /app
 
 USER node:node
 

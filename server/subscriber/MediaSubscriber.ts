@@ -19,7 +19,7 @@ import { EventSubscriber, In } from 'typeorm';
 
 @EventSubscriber()
 export class MediaSubscriber implements EntitySubscriberInterface<Media> {
-  private async updateChildRequestStatus(
+  private async completePendingRequests(
     manager: EntityManager,
     event: Media,
     is4k: boolean
@@ -27,20 +27,23 @@ export class MediaSubscriber implements EntitySubscriberInterface<Media> {
     const requestRepository = manager.getRepository(MediaRequest);
 
     const requests = await requestRepository.find({
-      where: { media: { id: event.id } },
+      where: {
+        media: { id: event.id },
+        status: MediaRequestStatus.PENDING,
+        is4k,
+      },
     });
 
     for (const request of requests) {
-      if (
-        request.is4k === is4k &&
-        request.status === MediaRequestStatus.PENDING
-      ) {
-        await updateRequestStatus(
-          manager,
-          request,
-          MediaRequestStatus.APPROVED
-        );
-      }
+      // TV completion requires authoritative Sonarr evidence for the requested
+      // seasons. Movies can transition directly once this quality is available.
+      await updateRequestStatus(
+        manager,
+        request,
+        event.mediaType === MediaType.MOVIE
+          ? MediaRequestStatus.COMPLETED
+          : MediaRequestStatus.APPROVED
+      );
     }
   }
 
@@ -158,56 +161,6 @@ export class MediaSubscriber implements EntitySubscriberInterface<Media> {
       return;
     }
 
-    try {
-      if (
-        event.entity.status === MediaStatus.AVAILABLE &&
-        event.databaseEntity?.status === MediaStatus.PENDING
-      ) {
-        await withNestedTransaction(event.manager, async (manager) => {
-          await this.updateChildRequestStatus(
-            manager,
-            event.entity as Media,
-            false
-          );
-        });
-      }
-    } catch (e) {
-      logger.error(
-        'Error while updating child request status in beforeUpdate subscriber',
-        {
-          label: 'Media',
-          mediaId: event.entity.id,
-          is4k: false,
-          errorMessage: e instanceof Error ? e.message : String(e),
-        }
-      );
-    }
-
-    try {
-      if (
-        event.entity.status4k === MediaStatus.AVAILABLE &&
-        event.databaseEntity?.status4k === MediaStatus.PENDING
-      ) {
-        await withNestedTransaction(event.manager, async (manager) => {
-          await this.updateChildRequestStatus(
-            manager,
-            event.entity as Media,
-            true
-          );
-        });
-      }
-    } catch (e) {
-      logger.error(
-        'Error while updating child request status in beforeUpdate subscriber',
-        {
-          label: 'Media',
-          mediaId: event.entity.id,
-          is4k: true,
-          errorMessage: e instanceof Error ? e.message : String(e),
-        }
-      );
-    }
-
     // Manually load related seasons into databaseEntity
     // for seasonStatusCheck in afterUpdate
     const seasons = await event.manager
@@ -223,6 +176,57 @@ export class MediaSubscriber implements EntitySubscriberInterface<Media> {
   public async afterUpdate(event: UpdateEvent<Media>): Promise<void> {
     if (!event.entity || !event.databaseEntity) {
       return;
+    }
+
+    // After the update so request subscribers read the media as available
+    try {
+      if (
+        event.entity.status === MediaStatus.AVAILABLE &&
+        event.databaseEntity.status === MediaStatus.PENDING
+      ) {
+        await withNestedTransaction(event.manager, async (manager) => {
+          await this.completePendingRequests(
+            manager,
+            event.entity as Media,
+            false
+          );
+        });
+      }
+    } catch (e) {
+      logger.error(
+        'Error while completing pending requests in afterUpdate subscriber',
+        {
+          label: 'Media',
+          mediaId: event.entity.id,
+          is4k: false,
+          errorMessage: e instanceof Error ? e.message : String(e),
+        }
+      );
+    }
+
+    try {
+      if (
+        event.entity.status4k === MediaStatus.AVAILABLE &&
+        event.databaseEntity.status4k === MediaStatus.PENDING
+      ) {
+        await withNestedTransaction(event.manager, async (manager) => {
+          await this.completePendingRequests(
+            manager,
+            event.entity as Media,
+            true
+          );
+        });
+      }
+    } catch (e) {
+      logger.error(
+        'Error while completing pending requests in afterUpdate subscriber',
+        {
+          label: 'Media',
+          mediaId: event.entity.id,
+          is4k: true,
+          errorMessage: e instanceof Error ? e.message : String(e),
+        }
+      );
     }
 
     const validStatuses = [

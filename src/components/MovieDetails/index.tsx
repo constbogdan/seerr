@@ -41,7 +41,10 @@ import globalMessages from '@app/i18n/globalMessages';
 import ErrorPage from '@app/pages/_error';
 import { sortCrewPriority } from '@app/utils/creditHelpers';
 import defineMessages from '@app/utils/defineMessages';
-import { getMediaRefreshInterval } from '@app/utils/refreshIntervalHelper';
+import {
+  getMediaRefreshInterval,
+  mediaRefreshInterval,
+} from '@app/utils/refreshIntervalHelper';
 import {
   ArrowRightCircleIcon,
   CloudIcon,
@@ -59,7 +62,7 @@ import {
 import { type RatingResponse } from '@server/api/ratings';
 import { IssueStatus } from '@server/constants/issue';
 import { MediaStatus, MediaType } from '@server/constants/media';
-import { MediaServerType } from '@server/constants/server';
+import { MediaServerType, ServerType } from '@server/constants/server';
 import type { MovieDetails as MovieDetailsType } from '@server/models/Movie';
 import axios from 'axios';
 import { countries } from 'country-flag-icons';
@@ -147,6 +150,10 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
     userId: user?.id,
   });
   const watchlistMutation = useDetailsWatchlistMutation(watchlistIdentity);
+  const sawDownload = useMemo(
+    () => ({ current: false }),
+    [routeMovieId, user?.id]
+  );
 
   const {
     data,
@@ -158,12 +165,17 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
       axios.get<MovieDetailsType>(url).then((response) => response.data),
     {
       fallbackData: movie?.id === routeMovieId ? movie : undefined,
-      refreshInterval: (latest) =>
-        getMediaRefreshInterval(
-          (latest ?? (movie?.id === routeMovieId ? movie : undefined))
-            ?.mediaInfo,
+      refreshInterval: (latest) => {
+        const media = (
+          latest ?? (movie?.id === routeMovieId ? movie : undefined)
+        )?.mediaInfo;
+        const upstreamInterval = mediaRefreshInterval(
+          media,
+          sawDownload,
           15000
-        ),
+        );
+        return getMediaRefreshInterval(media, 15000) || upstreamInterval;
+      },
     }
   );
 
@@ -179,10 +191,14 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
   useEffect(() => {
     if (router.query.manage === '1') {
       setShowManager(true);
-      router.replace({
-        pathname: router.pathname,
-        query: { movieId: router.query.movieId },
-      });
+      router.replace(
+        {
+          pathname: router.pathname,
+          query: { movieId: router.query.movieId },
+        },
+        undefined,
+        { shallow: true }
+      );
     }
   }, [router, router.query.manage]);
 
@@ -332,26 +348,38 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
 
   function getAvailableMediaServerName() {
     if (settings.currentSettings.mediaServerType === MediaServerType.EMBY) {
-      return intl.formatMessage(messages.play, { mediaServerName: 'Emby' });
+      return intl.formatMessage(messages.play, {
+        mediaServerName: ServerType.EMBY,
+      });
     }
 
     if (settings.currentSettings.mediaServerType === MediaServerType.PLEX) {
-      return intl.formatMessage(messages.play, { mediaServerName: 'Plex' });
+      return intl.formatMessage(messages.play, {
+        mediaServerName: ServerType.PLEX,
+      });
     }
 
-    return intl.formatMessage(messages.play, { mediaServerName: 'Jellyfin' });
+    return intl.formatMessage(messages.play, {
+      mediaServerName: ServerType.JELLYFIN,
+    });
   }
 
   function getAvailable4kMediaServerName() {
     if (settings.currentSettings.mediaServerType === MediaServerType.EMBY) {
-      return intl.formatMessage(messages.play, { mediaServerName: 'Emby' });
+      return intl.formatMessage(messages.play4k, {
+        mediaServerName: ServerType.EMBY,
+      });
     }
 
     if (settings.currentSettings.mediaServerType === MediaServerType.PLEX) {
-      return intl.formatMessage(messages.play4k, { mediaServerName: 'Plex' });
+      return intl.formatMessage(messages.play4k, {
+        mediaServerName: ServerType.PLEX,
+      });
     }
 
-    return intl.formatMessage(messages.play4k, { mediaServerName: 'Jellyfin' });
+    return intl.formatMessage(messages.play4k, {
+      mediaServerName: ServerType.JELLYFIN,
+    });
   }
 
   const onClickWatchlistBtn = async (): Promise<void> => {
@@ -535,10 +563,14 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
         mediaType="movie"
         onClose={() => {
           setShowManager(false);
-          router.replace({
-            pathname: router.pathname,
-            query: { movieId: router.query.movieId },
-          });
+          router.replace(
+            {
+              pathname: router.pathname,
+              query: { movieId: router.query.movieId },
+            },
+            undefined,
+            { shallow: true }
+          );
         }}
         revalidate={() => revalidate()}
         show={showManager}

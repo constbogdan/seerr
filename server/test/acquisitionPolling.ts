@@ -13,7 +13,8 @@ export const acquisitionSurfaces = {
 // Execute the actual component hook call, not a copy of its polling callback.
 // Both the unit fixture and the explicit browser fixture use this extraction.
 export function acquisitionHookSource(
-  surface: keyof typeof acquisitionSurfaces
+  surface: keyof typeof acquisitionSurfaces,
+  includeMountEffect = false
 ) {
   const filename = path.join(__dirname, '../..', acquisitionSurfaces[surface]);
   const source = ts.createSourceFile(
@@ -23,7 +24,16 @@ export function acquisitionHookSource(
     true
   );
   const calls: string[] = [];
+  const effects: string[] = [];
   function visit(node: ts.Node) {
+    if (
+      includeMountEffect &&
+      surface === 'RequestItem' &&
+      ts.isCallExpression(node) &&
+      node.expression.getText(source) === 'useEffect' &&
+      node.getText(source).includes('revalidate()')
+    )
+      effects.push(node.getText(source));
     if (
       ts.isCallExpression(node) &&
       node.expression.getText(source) === 'useSWR' &&
@@ -40,9 +50,12 @@ export function acquisitionHookSource(
   }
   visit(source);
   assert.equal(calls.length, 1, `${surface} must have one acquisition poller`);
+  if (includeMountEffect && surface === 'RequestItem')
+    assert.equal(effects.length, 1, 'RequestItem must revalidate on mount');
   return `function ${surface}(context) {
     const { request, movie, tv, routeMovieId, routeTvId, detailsCacheKey,
-      useSWR, axios, getRequestRefreshInterval, getMediaRefreshInterval } = context;
-    return ${calls[0]};
+      useSWR, axios, getRequestRefreshInterval, getMediaRefreshInterval,
+      mediaRefreshInterval, sawDownload, useEffect } = context;
+    ${effects.length ? `const result = ${calls[0]}; const { mutate: revalidate } = result; ${effects[0]}; return result;` : `return ${calls[0]};`}
   }`;
 }

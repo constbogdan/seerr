@@ -85,6 +85,9 @@ describe('Collection Details movie grid', () => {
       collectionPage,
       /<CollectionDetails collection=\{collection\}/
     );
-    assert.match(moviePage, /<MovieDetails movie=\{movie\}/);
+    assert.match(
+      moviePage,
+      /<MovieDetails\s+(?:key=\{movie\?\.id\}\s+)?movie=\{movie\}/
+    );
   });
 });

@@ -21,7 +21,7 @@ describe('removal execution migration', () => {
     try {
       await database.initialize();
       const applied = await database.runMigrations();
-      assert.equal(applied.at(-1)?.name, 'AddSimilarCollections1790000000053');
+      assert.equal(applied.at(-1)?.name, 'AddMediaPlexRatingKeys1794666022028');
       const runner = database.createQueryRunner();
       const execution = await runner.getTable('removal_execution');
       const claim = await runner.getTable('removal_execution_claim');
@@ -47,6 +47,7 @@ describe('removal execution migration', () => {
       assert.deepEqual(await runner.query('PRAGMA foreign_key_check'), []);
       await runner.release();
 
+      await database.undoLastMigration(); // Plex rating keys
       await database.undoLastMigration(); // Similar Collections
       await database.undoLastMigration(); // Movie collection observations
       await database.undoLastMigration(); // Fresh category flags
@@ -111,6 +112,7 @@ describe('removal execution migration', () => {
     try {
       await database.initialize();
       await database.runMigrations();
+      await database.undoLastMigration(); // Plex rating keys
       await database.undoLastMigration(); // Similar Collections
       await database.undoLastMigration(); // Movie collection observations
       await database.undoLastMigration(); // Fresh category flags
@@ -144,6 +146,7 @@ describe('removal execution migration', () => {
           'AddFreshCategories1790000000051',
           'AddMovieCollectionObservation1790000000052',
           'AddSimilarCollections1790000000053',
+          'AddMediaPlexRatingKeys1794666022028',
         ]
       );
       assert.deepEqual(

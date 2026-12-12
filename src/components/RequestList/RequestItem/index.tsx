@@ -29,7 +29,7 @@ import type { MovieDetails } from '@server/models/Movie';
 import type { TvDetails } from '@server/models/Tv';
 import axios from 'axios';
 import Link from 'next/link';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useInView } from 'react-intersection-observer';
 import { FormattedRelativeTime, useIntl } from 'react-intl';
 import useSWR, { mutate } from 'swr';
@@ -327,11 +327,18 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
     `/api/v1/request/${request.id}`,
     {
       fallbackData: request,
+      // Force one fresh exact-ID read below, even when another surface just
+      // populated SWR's deduplication cache with an older request state.
+      revalidateOnMount: false,
       ...(request.type === 'tv' ? { compare: Object.is } : {}),
       refreshInterval: (latest) =>
         getRequestRefreshInterval(latest ?? request, 15000),
     }
   );
+
+  useEffect(() => {
+    void revalidate();
+  }, [revalidate]);
 
   const [isRetrying, setRetrying] = useState(false);
   const [updatingType, setUpdatingType] = useState<
@@ -388,6 +395,7 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
     try {
       const result = await axios.post(`/api/v1/request/${request.id}/retry`);
       revalidate(result.data);
+      revalidateList();
     } catch {
       addToast(intl.formatMessage(messages.failedretry), {
         autoDismiss: true,
