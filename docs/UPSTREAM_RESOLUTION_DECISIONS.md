@@ -385,6 +385,50 @@ operator-reported NAS/runtime acceptance are deliberately separated in the
 
 ### PR #78 resolution in progress: authenticated scope
 
+**Selective Request List decision (local, unpublished).** Exclude upstream
+#3647's per-row refetch suppression and list-to-detail cache seeding. The
+downstream row's mount, focus, reconnect and acquisition-dependent refresh
+behavior remains authoritative: the list and exact-ID responses are not
+interchangeable, including physical-season relationships and timing of queue
+observations. Preserve the unrelated upstream `revalidateList()` after retry.
+Adapt tests that exclusively required the excluded optimization to verify
+revalidation and acquisition polling instead; do not treat this exception as
+permission to weaken authorization, lifecycle or status tests. Native upstream
+commit ancestry is retained. The final candidate requires the resolver's
+authenticated scope and test-floor review before publication.
+
+**Rapid-navigation correction (local, unpublished).** The protected
+pre-integration build and the published candidate both retained a stale pending
+exact-ID SWR entry after rapid navigation from Recent Requests; the same
+deterministic browser scenario failed on both. This is a pre-existing defect,
+but it blocks the retained upstream status-consistency regression. The row now
+forces one exact-ID revalidation on mount, rather than accepting a recently
+deduplicated response from another surface. It does not seed the detail cache
+from the list, suppress focus or reconnect refresh, or replace the acquisition
+polling interval. The local five-scenario Request List browser run passed, as
+did the 2,366-test unit suite on the corrected source. Resolver authentication,
+the authenticated deterministic test floor, hosted Full validation, and
+pre-deployment Jellyfin runtime acceptance remain separate gates.
+
+Targeted reassessment of the original 44-commit episode, without expanding it:
+
+| Upstream change | Decision | Rationale and remaining validation |
+| --- | --- | --- |
+| #3647 request-row refetch optimization | EXCLUDE | Conflicts with acquisition refresh and list/detail projection semantics; test mount, focus, reconnect, status, authorization and acquisition lifecycle. |
+| #3676 Details download polling | ADAPT | Retain downstream acquisition observation and lifecycle behavior alongside compatible Details fixes; run polling and browser regressions. |
+| #3659 pending-request completion; #3461 missing provider | ADAPT | Preserve downstream compare-and-set, requested-season and Sonarr-backed settlement, including stale approvals; run request, subscriber and scanner tests. |
+| #3697 Jellyfin episode SeasonId filtering | ACCEPT | Avoids unrelated-season episodes; retain missing-ID fallback. Authenticated Jellyfin 10.10.7 runtime testing remains required before deployment. |
+| #3699 credential-safe refresh logging | ACCEPT | Security improvement; retain credential-redaction tests. |
+| #3026 split Plex libraries and 4K | ADAPT | Preserve downstream availability, identity and source-scope safeguards; validate scanner, availability and migration tests. |
+| #3695 and new Plex rating-key migrations | ADAPT | Keep released downstream history and additive SQLite change with forward/rollback data preservation; PostgreSQL runtime remains unverified. |
+| #3742 Scorecard workflow | EXCLUDE | Operator-approved workflow-security exception and corresponding lockfile changes; keep existing workflow inventory and verify automation before integration. |
+| #3764 provider server-zero deletion | ADAPT | Preserve authoritative source and deletion safety; run media-route regressions. |
+| #3744 Docker hardened images, dependency and workflow updates | ACCEPT for candidate review | Retain the reviewed upstream updates and existing workflow-security boundaries; image validation is deferred to the downstream pipeline. |
+
+Other translation, accessibility, presentation and test changes remain as
+previously reviewed; no additional exclusion is justified by this targeted pass.
+Source acceptance is distinct from hosted checks and production compatibility.
+
 This is a local, unpublished candidate for upstream target
 `a60e1da63d94d28c417141ce49eeb25faaaf4b5a`, not an integrated decision. The
 operator directed exclusion of the new Scorecard workflow because it cannot be

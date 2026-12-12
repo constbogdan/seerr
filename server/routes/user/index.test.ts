@@ -221,6 +221,7 @@ describe('PUT /user', () => {
     const res = await agent.put('/user').send({
       ids: [otherAdmin.id, manager.id, regular.id].map(String),
       permissions: Permission.VOTE,
+      includeInUserMetrics: true,
     });
 
     assert.strictEqual(res.status, 200);
@@ -236,9 +237,11 @@ describe('PUT /user', () => {
     const { otherAdmin } = await seedManagerAndAdmin();
     const owner = await loginAs('admin@seerr.dev', 'test1234');
 
-    const res = await owner
-      .put('/user')
-      .send({ ids: [String(otherAdmin.id)], permissions: Permission.REQUEST });
+    const res = await owner.put('/user').send({
+      ids: [String(otherAdmin.id)],
+      permissions: Permission.REQUEST,
+      includeInUserMetrics: true,
+    });
 
     assert.strictEqual(res.status, 200);
     assert.strictEqual(await permissionsOf(otherAdmin.id), Permission.REQUEST);

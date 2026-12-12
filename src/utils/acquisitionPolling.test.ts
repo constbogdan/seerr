@@ -18,6 +18,7 @@ import {
   getMediaRefreshInterval,
   getRequestDownloadStatus,
   getRequestRefreshInterval,
+  mediaRefreshInterval,
 } from './refreshIntervalHelper';
 
 const approved = {
@@ -59,6 +60,7 @@ type Options = {
   fallbackData: unknown;
   refreshInterval: (latest?: unknown) => number;
   compare?: (left: unknown, right: unknown) => boolean;
+  revalidateOnMount?: boolean;
 };
 type Surface = keyof typeof acquisitionSurfaces;
 function options(surface: Surface, parent = approved, route = 200) {
@@ -81,6 +83,8 @@ function options(surface: Surface, parent = approved, route = 200) {
     detailsCacheKey: key,
     getRequestRefreshInterval,
     getMediaRefreshInterval,
+    mediaRefreshInterval,
+    sawDownload: { current: false },
     useSWR: (actualKey: unknown, ...args: unknown[]) => {
       calls++;
       assert.deepEqual(
@@ -95,7 +99,9 @@ function options(surface: Surface, parent = approved, route = 200) {
     ...(surface === 'MovieDetails' ? [] : ['compare']),
     'fallbackData',
     'refreshInterval',
+    ...(surface === 'RequestItem' ? ['revalidateOnMount'] : []),
   ]);
+  if (surface === 'RequestItem') assert.equal(result.revalidateOnMount, false);
   return result;
 }
 const latest = (surface: Surface, request: typeof approved) =>

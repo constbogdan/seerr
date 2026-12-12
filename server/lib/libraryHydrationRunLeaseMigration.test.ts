@@ -18,6 +18,7 @@ describe('hydration run lease migration', () => {
     try {
       await database.initialize();
       await database.runMigrations();
+      await database.undoLastMigration(); // Plex rating keys
       await database.undoLastMigration(); // Similar Collections
       await database.undoLastMigration(); // Movie collection observations
       await database.undoLastMigration(); // Fresh category flags
@@ -32,7 +33,7 @@ describe('hydration run lease migration', () => {
       );
 
       const applied = await database.runMigrations();
-      assert.equal(applied.at(-1)?.name, 'AddSimilarCollections1790000000053');
+      assert.equal(applied.at(-1)?.name, 'AddMediaPlexRatingKeys1794666022028');
       assert.deepEqual(
         await database.query(
           `SELECT "id", "source", "status", "heartbeatAt", "leaseExpiresAt" FROM "hydration_run" WHERE "id" = 9001`

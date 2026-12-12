@@ -23,18 +23,35 @@ describe('Request List', () => {
     cy.loginAsAdmin();
     cy.viewport(1280, 800);
 
-    cy.intercept('GET', '/api/v1/movie/*').as('getMovie');
-    cy.intercept('GET', '/api/v1/tv/*').as('getTv');
+    // Keep these request-list tests independent of external TMDB availability.
+    cy.intercept('GET', '/api/v1/movie/*', (req) => {
+      const id = Number(req.url.match(/\d+$/)?.[0]);
+      const title = {
+        438148: 'Minions: The Rise of Gru',
+        361743: 'Top Gun: Maverick',
+      }[id];
+      req.reply(
+        title ? { id, title, releaseDate: '2022-01-01' } : { statusCode: 404 }
+      );
+    }).as('getMovie');
+    cy.intercept('GET', '/api/v1/tv/*', (req) => {
+      const id = Number(req.url.match(/\d+$/)?.[0]);
+      req.reply(
+        id === 66732
+          ? { id, name: 'Stranger Things', firstAirDate: '2016-01-01' }
+          : { statusCode: 404 }
+      );
+    }).as('getTv');
   });
 
-  it('does not refetch each request on load', () => {
+  it('revalidates each request on load', () => {
     cy.fixture('requests.json').then(stubRequests);
     visitRequests();
 
-    cy.get('@getRequest.all').should('have.length', 0);
+    cy.get('@getRequest.all').should('have.length', 3);
   });
 
-  it('does not refetch each request on window focus', () => {
+  it('revalidates each request on window focus', () => {
     cy.fixture('requests.json').then(stubRequests);
     visitRequests();
 
@@ -49,12 +66,17 @@ describe('Request List', () => {
     });
     cy.wait(1000);
 
-    cy.get('@getRequestOnFocus.all').should('have.length', 0);
+    cy.get('@getRequestOnFocus.all').should('have.length', 3);
   });
 
-  it('does not refetch each request on reconnect', () => {
+  it('revalidates each request on reconnect', () => {
     cy.fixture('requests.json').then(stubRequests);
     visitRequests();
+
+    // SWR's default 2-second deduplication retains in-flight/recent reads.
+    // Exercise a real offline-to-online transition after that window.
+    cy.window().then((win) => win.dispatchEvent(new win.Event('offline')));
+    cy.wait(2100);
 
     cy.intercept({ method: 'GET', url: requestDetailUrl }).as(
       'getRequestOnReconnect'
@@ -64,7 +86,7 @@ describe('Request List', () => {
     });
     cy.wait(1000);
 
-    cy.get('@getRequestOnReconnect.all').should('have.length', 0);
+    cy.get('@getRequestOnReconnect.all').should('have.length', 3);
   });
 
   it('does not show a stale request after client-side navigation', () => {
@@ -86,6 +108,9 @@ describe('Request List', () => {
       });
       cy.contains('.slider-header', 'Recent Requests').find('a').click();
       cy.wait('@getRequests');
+      cy.wait('@getRequest')
+        .its('request.url')
+        .should('match', /\/101$/);
       cy.location('pathname').should('eq', '/requests');
       cy.window().should('have.prop', 'beforeNavigation', true);
     });
@@ -116,12 +141,16 @@ describe('Request List', () => {
       stubRequests(requests);
     });
     visitRequests();
+    cy.wait(['@getRequest', '@getRequest', '@getRequest']);
 
     cy.tick(15000);
 
-    cy.wait('@getRequest')
-      .its('request.url')
-      .should('match', /\/api\/v1\/request\/101$/);
-    cy.get('@getRequest.all').should('have.length', 1);
+    cy.wait(['@getRequest', '@getRequest']);
+    // The approved, unfinished TV request also retains downstream polling.
+    cy.get('@getRequest.all').should((requests) => {
+      expect(
+        requests.map(({ request }) => request.url.match(/\d+$/)[0]).sort()
+      ).to.deep.equal(['101', '101', '102', '103', '103']);
+    });
   });
 });
