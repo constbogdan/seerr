@@ -40,6 +40,7 @@
         'scripts/seerr_repository.py'
         'scripts/seerr_validation_reuse.py'
         'scripts/hosted_upstream.py'
+        'scripts/operator_authorization.py'
         'scripts/resolve_upstream.py'
         'scripts/resolve-upstream.ps1'
         'scripts/sync-upstream.ps1'

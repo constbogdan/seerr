@@ -309,3 +309,28 @@ control sequence, or unbounded command output may enter retained evidence.
 
 No failure path permits force push, direct merge, silent conflict choice, Draft
 readiness mutation, image publication, or replacement of human-reviewed work.
+# Published managed-candidate corrections
+
+When a managed Draft already contains its native upstream merge, do not restart
+the upstream episode or rewrite its ancestry. The resolver can authenticate the
+exact published merge using the versioned operator-authorization comment and
+the previously authenticated hosted evidence, and can prepare an independently
+authorized correction. See [the authorization record and threat model](PUBLISHED_CANDIDATE_PROOF_PROPOSAL.md).
+
+Store the explicitly selected comment IDs and exact records in the ignored
+`.upstream-sync/resolution-handoff.json`: add `published` and `correction`
+objects, each containing `comment_id` and `record`. For each previously
+published correction, add a `prior_corrections` array entry containing
+`comment_id`, `record`, and its exact `commit`. These local entries are not
+authority: the resolver rereads GitHub, validates the immutable ancestry and
+rechecks the records and current permissions. Do not have automation create
+the comments. Review and stage the exact correction tree before authorization.
+
+If the protected branch advanced, the resolver first starts its ordinary
+native protected-branch reconciliation. Review that merge and rerun the
+resolver before preparing the single-parent correction. The published merge
+record names its historical protected baseline; the correction record names
+the currently authenticated protected baseline and its actual parent. The
+resolver reauthenticates the authorization before handoff and prepare-PR
+repeats it immediately before push. Existing CI, branch protection, focused
+test floor, native ancestry and default-no-publication gates remain unchanged.

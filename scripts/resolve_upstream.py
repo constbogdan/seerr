@@ -15,6 +15,7 @@ from pathlib import Path
 
 import seerr_validation_policy
 import hosted_upstream
+import operator_authorization
 from seerr_repository import (
     PROTECTED_BRANCH,
     SEERR_DOWNSTREAM_REPOSITORY,
@@ -65,6 +66,7 @@ class Candidate:
     current_observation: dict | None = None
     current_main: str | None = None
     refusal: str | None = None
+    published_proof: dict | None = None
 
 
 class Runner:
@@ -216,7 +218,8 @@ def load_observation(runner: Runner, root: Path, pr: dict, episode: str,
 
 
 def authenticate_waiting_blocker(runner: Runner, root: Path, pr: dict, original: dict,
-                                 evidence: dict, repository: str) -> None:
+                                 evidence: dict, repository: str, *, actual_live_head=None,
+                                 validated_published_head=None) -> None:
     """Bind a newer observation's blocker to its own original blocked episode."""
     episode = validate_pr(pr, int(pr["number"]), repository)
     validate_observation(original, pr, episode, runner=runner, root=root, repository=repository)
@@ -236,18 +239,20 @@ def authenticate_waiting_blocker(runner: Runner, root: Path, pr: dict, original:
         raise Refusal("Original blocked inputs are not ancestors of the current observation.")
     runner.run(["git", "fetch", "--quiet", "--no-tags", "origin",
                 f"refs/pull/{int(pr['number'])}/head"], cwd=root)
-    if git_text(runner, root, "rev-parse", "FETCH_HEAD") != pr["head"]["sha"]:
+    if git_text(runner, root, "rev-parse", "FETCH_HEAD") != (actual_live_head or pr["head"]["sha"]):
         raise Refusal("Selected Draft head changed during waiting-proof authentication.")
     authenticate_upstream_history(runner, root, evidence["upstream_sha"])
     candidate = Candidate(pr, original, {})
     context = blocked_context(runner, root, candidate)
     if context.get("mergeBase") != original["comparison_baseline"]:
         raise Refusal("Blocked candidate comparison baseline differs from original evidence.")
-    validate_draft_extension_scope(runner, root, candidate)
+    if validated_published_head != pr["head"]["sha"]:
+        validate_draft_extension_scope(runner, root, candidate)
 
 
 def load_current_reuse_observation(runner: Runner, root: Path, pr: dict, original: dict,
-                                   current_main: str, repository=REPOSITORY) -> dict:
+                                   current_main: str, repository=REPOSITORY, *, actual_live_head=None,
+                                   validated_published_head=None) -> dict:
     """Authenticate fresh hosted reuse or a newer episode's exact blocking Draft."""
     repository = authenticate_downstream_repository(repository)
     original_run = RUN_ID.search(str(original.get("run_url") or ""))
@@ -315,7 +320,9 @@ def load_current_reuse_observation(runner: Runner, root: Path, pr: dict, origina
                     run_id=run_id, attempt=attempt, repository=repository,
                 )
                 if waiting:
-                    authenticate_waiting_blocker(runner, root, pr, original, evidence, repository)
+                    authenticate_waiting_blocker(runner, root, pr, original, evidence, repository,
+                                                 actual_live_head=actual_live_head,
+                                                 validated_published_head=validated_published_head)
                 original_anchor = original.get("candidate_sha")
                 live_head = pr.get("head", {}).get("sha")
                 if (not original_anchor or not live_head
@@ -487,6 +494,24 @@ def classify_dependencies(runner: Runner, root: Path, candidates: list[Candidate
         if is_ancestor(runner, root, repository, candidate.pr["head"]["sha"], main_sha):
             candidate.state = "Superseded"
             continue
+        proof_path = root / RESOLUTION_HANDOFF
+        if proof_path.is_file():
+            try:
+                local_proof = json.loads(proof_path.read_text(encoding="utf-8"))
+                proof_pr = local_proof.get("published", {}).get("record", {}).get("pr_number")
+            except (OSError, ValueError, AttributeError, TypeError) as error:
+                raise Refusal("Published-candidate authorization handoff is malformed.") from error
+            if proof_pr == int(candidate.pr["number"]):
+                try:
+                    candidate.published_proof = authenticate_published_candidate(
+                        runner, root, candidate, main_sha, repository
+                    )
+                    candidate.current_main = main_sha
+                    candidate.state = "Ready for published correction"
+                except Refusal as error:
+                    candidate.state = "Dependency ambiguous"
+                    candidate.refusal = str(error)
+                continue
         observed_main = candidate.observation.get("downstream_sha")
         if observed_main != main_sha:
             if not observed_main or not is_ancestor(
@@ -498,8 +523,17 @@ def classify_dependencies(runner: Runner, root: Path, candidates: list[Candidate
                     runner, root, candidate.pr, candidate.observation, main_sha, repository
                 )
             except Refusal as error:
-                candidate.state = "Dependency ambiguous"
-                candidate.refusal = str(error)
+                try:
+                    proof = authenticate_published_candidate(
+                        runner, root, candidate, main_sha, repository
+                    )
+                except Refusal as proof_error:
+                    candidate.state = "Dependency ambiguous"
+                    candidate.refusal = f"{error} Published-candidate proof: {proof_error}"
+                    continue
+                candidate.current_main = main_sha
+                candidate.published_proof = proof
+                candidate.state = "Ready for published correction"
                 continue
             original_upstream = candidate.observation.get("upstream_sha")
             current_upstream = current.get("upstream_sha")
@@ -546,7 +580,7 @@ def classify_dependencies(runner: Runner, root: Path, candidates: list[Candidate
         if predecessors:
             candidate.state = f"Waiting on PR #{predecessors[0]}"
             candidate.predecessor = predecessors[0]
-        elif candidate.state == "Ready for protected-branch reconciliation":
+        elif candidate.state in {"Ready for protected-branch reconciliation", "Ready for published correction"}:
             continue
         elif len(active) == 1 or any(edges.values()):
             candidate.state = "Ready for resolution"
@@ -639,7 +673,411 @@ def blocked_context(runner: Runner, root: Path, candidate: Candidate) -> dict:
     return context
 
 
-def validate_draft_extension_scope(runner: Runner, root: Path, candidate: Candidate) -> list[str]:
+def authenticate_published_merge_graph(runner: Runner, root: Path, candidate: Candidate,
+                                       protected_head: str, record: dict, *, actual_live_head=None) -> str:
+    """Prove the published native merge retains its original managed episode.
+
+    The comment record must also be authenticated independently against GitHub;
+    this function verifies Git and hosted-observation identities only.  It does
+    not by itself admit a candidate into dependency classification.
+    """
+    pr, observation = candidate.pr, candidate.observation
+    episode = validate_pr(pr, int(pr["number"]))
+    live = pr["head"]["sha"]
+    upstream = observation.get("upstream_sha")
+    expected = {
+        "action": "authorize", "pr_number": int(pr["number"]),
+        "episode_id": episode, "managed_branch": pr["head"]["ref"],
+        "protected_ref": f"refs/heads/{BASE_BRANCH}", "protected_head": protected_head,
+        "upstream_target": upstream, "candidate_kind": "published_merge",
+        "candidate_commit": live,
+    }
+    if any(record.get(key) != value for key, value in expected.items()):
+        raise Refusal("Published candidate authorization identity differs from managed episode.")
+    parents = git_text(runner, root, "show", "-s", "--format=%P", live).split()
+    if len(parents) != 2 or parents[1] != upstream or record.get("candidate_parents") != parents:
+        raise Refusal("Published candidate does not retain its exact ordered native merge parents.")
+    tree = git_text(runner, root, "rev-parse", live + "^{tree}")
+    if record.get("candidate_tree") != tree:
+        raise Refusal("Published candidate tree differs from operator authorization.")
+    prior = record.get("observed_pr_head")
+    if not isinstance(prior, str) or not re.fullmatch(r"[0-9a-f]{40}", prior):
+        raise Refusal("Published candidate has no authenticated prior managed head.")
+    first = parents[0]
+    if not observation.get("conflict_paths"):
+        if (live != observation.get("candidate_sha") or prior != live
+                or first != observation.get("downstream_sha") or protected_head != first
+                or observation.get("candidate_tree") != tree):
+            raise Refusal("Published clean candidate differs from the original hosted native merge.")
+        validate_observation(observation, pr, episode, runner=runner, root=root)
+        authenticate_upstream_history(runner, root, upstream)
+        return first
+    if first == prior:
+        if not is_ancestor(runner, root, REPOSITORY, protected_head, prior):
+            raise Refusal("Published first parent does not contain the protected baseline.")
+    else:
+        reconciliation = git_text(runner, root, "show", "-s", "--format=%P", first).split()
+        if reconciliation != [prior, protected_head]:
+            raise Refusal("Published reconciliation does not have exact ordered parents [prior, protected].")
+    historic_pr = dict(pr)
+    historic_pr["head"] = dict(pr["head"], sha=prior)
+    validate_observation(observation, historic_pr, episode, runner=runner, root=root)
+    historic = Candidate(historic_pr, observation, candidate.ci)
+    blocked_context(runner, root, historic)
+    historic.current_main = protected_head
+    validate_reconciliation_scope(runner, root, historic, first)
+    authenticate_upstream_history(runner, root, upstream)
+    return first
+
+
+def authenticate_published_candidate(runner: Runner, root: Path, candidate: Candidate,
+                                     protected_head: str, repository=REPOSITORY) -> dict:
+    """Authenticate an explicitly authorized published merge and its exact scope."""
+    observation = candidate.observation
+    original_run = RUN_ID.search(str(observation.get("run_url") or ""))
+    if (not original_run or observation.get("evidence_warning")
+            or not isinstance(observation.get("automation_changes"), list)):
+        raise Refusal("Published-candidate proof requires the complete original hosted artifact.")
+    run = json_output(runner, ["gh", "api", f"repos/{repository}/actions/runs/{original_run.group(1)}"], root)
+    if (str(run.get("id")) != original_run.group(1)
+            or run.get("path") != UPSTREAM_WORKFLOW_PATH
+            or run.get("head_branch") != BASE_BRANCH
+            or run.get("head_sha") != observation.get("downstream_sha")
+            or run.get("event") not in {"schedule", "workflow_dispatch"}
+            or run.get("status") != "completed" or run.get("conclusion") != "success"
+            or str(run.get("run_attempt")) != str(observation.get("run_attempt"))
+            or run.get("repository", {}).get("full_name") != repository):
+        raise Refusal("Original hosted synchronization run identity cannot be authenticated.")
+    path = root / RESOLUTION_HANDOFF
+    try:
+        handoff = json.loads(path.read_text(encoding="utf-8"))
+        published = handoff["published"]
+        record, comment_id = published["record"], published["comment_id"]
+        if not isinstance(record, dict) or not isinstance(comment_id, int):
+            raise ValueError("Invalid published authorization handoff.")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise Refusal("A published-candidate operator authorization handoff is required.") from error
+    try:
+        proof = operator_authorization.authenticate(
+            runner, root, repository, int(candidate.pr["number"]), comment_id, record
+        )
+    except operator_authorization.AuthorizationError as error:
+        raise Refusal(f"Published operator authorization refused: {error}") from error
+    actual_head = candidate.pr["head"]["sha"]
+    published_head = record.get("candidate_commit")
+    runner.run(["git", "fetch", "--quiet", "--no-tags", "origin",
+                f"refs/pull/{int(candidate.pr['number'])}/head"], cwd=root)
+    if git_text(runner, root, "rev-parse", "FETCH_HEAD") != actual_head:
+        raise Refusal("Managed Draft head moved during candidate authentication.")
+    historical_pr = dict(candidate.pr)
+    historical_pr["head"] = dict(candidate.pr["head"], sha=published_head)
+    historical = Candidate(historical_pr, candidate.observation, candidate.ci)
+    historic_protected = record.get("protected_head")
+    if not isinstance(historic_protected, str) or not re.fullmatch(r"[0-9a-f]{40}", historic_protected):
+        raise Refusal("Published authorization has no exact historical protected baseline.")
+    if not is_ancestor(runner, root, repository, historic_protected, protected_head):
+        raise Refusal("Published protected baseline is not an ancestor of current protected main.")
+    first = authenticate_published_merge_graph(
+        runner, root, historical, historic_protected, record, actual_live_head=actual_head
+    )
+    published_paths = ([] if not candidate.observation.get("conflict_paths") else git_text(
+        runner, root, "diff", "--no-renames", "--name-only", first, published_head, "--"
+    ).splitlines())
+    original_anchor = candidate.observation.get("candidate_sha")
+    prior_head = record.get("observed_pr_head")
+    draft_paths = git_text(runner, root, "diff", "--no-renames", "--name-only",
+                           original_anchor, prior_head, "--").splitlines()
+    extension_paths = sorted(set(published_paths) | set(draft_paths))
+    attention = sorted(set(candidate.observation.get("review_paths") or []) |
+                       set(candidate.observation.get("conflict_paths") or []))
+    derived = derive_tree_filters(runner, root, published_head, published_paths or attention, attention)
+    validate_tree_filters(runner, root, published_head, derived)
+    declared = record["required_tests"]
+    if not set(derived) <= set(declared):
+        raise Refusal("Published authorization would weaken the deterministic test floor.")
+    validate_tree_filters(runner, root, published_head, declared)
+    extensions = validate_authorized_extensions(
+        runner, root, candidate, historic_protected, extension_paths, record["semantic_extensions"],
+        test_tree=published_head,
+    )
+    validate_tree_scope(runner, root, published_head, published_paths, attention, set(extensions))
+    prior_pr = dict(candidate.pr)
+    prior_pr["head"] = dict(candidate.pr["head"], sha=prior_head)
+    prior_candidate = Candidate(prior_pr, candidate.observation, candidate.ci)
+    validate_draft_extension_scope(runner, root, prior_candidate, set(extensions))
+    if candidate.observation.get("downstream_sha") != historic_protected:
+        load_current_reuse_observation(runner, root, prior_pr, candidate.observation,
+                                       historic_protected, repository, actual_live_head=actual_head,
+                                       validated_published_head=prior_head)
+    result = {"snapshot": proof, "record": record, "first_parent": first,
+              "paths": published_paths, "extensions": extensions,
+              "required_tests": sorted(set(declared))}
+    previous_head = published_head
+    corrections = handoff.get("prior_corrections", [])
+    if not isinstance(corrections, list):
+        raise Refusal("Prior correction chain is malformed.")
+    for prior in corrections:
+        if not isinstance(prior, dict) or set(prior) != {"comment_id", "record", "commit"}:
+            raise Refusal("Prior correction chain entry is malformed.")
+        prior_record, prior_commit = prior["record"], prior["commit"]
+        if not isinstance(prior_record, dict) or not isinstance(prior_commit, str):
+            raise Refusal("Prior correction identities are malformed.")
+        prior_protected = prior_record.get("protected_head")
+        prior_parents = prior_record.get("candidate_parents")
+        if (not isinstance(prior_protected, str) or not re.fullmatch(r"[0-9a-f]{40}", prior_protected)
+                or not is_ancestor(runner, root, repository, prior_protected, protected_head)
+                or not isinstance(prior_parents, list) or len(prior_parents) != 1):
+            raise Refusal("Prior correction protected baseline or parent is invalid.")
+        prior_parent = prior_parents[0]
+        if prior_parent != previous_head:
+            if git_text(runner, root, "show", "-s", "--format=%P", prior_parent).split() != [previous_head, prior_protected]:
+                raise Refusal("Prior correction reconciliation ancestry differs.")
+            prior_pr = dict(candidate.pr)
+            prior_pr["head"] = dict(candidate.pr["head"], sha=previous_head)
+            prior_candidate = Candidate(prior_pr, candidate.observation, candidate.ci,
+                                        current_main=prior_protected)
+            validate_reconciliation_scope(runner, root, prior_candidate, prior_parent)
+        elif not is_ancestor(runner, root, repository, prior_protected, previous_head):
+            raise Refusal("Prior correction does not contain its protected baseline.")
+        expected = {
+            "action": "authorize", "pr_number": int(candidate.pr["number"]),
+            "episode_id": marker(candidate.pr.get("body", "")),
+            "managed_branch": candidate.pr["head"]["ref"],
+            "protected_ref": f"refs/heads/{BASE_BRANCH}", "protected_head": prior_protected,
+            "upstream_target": candidate.observation.get("upstream_sha"),
+            "candidate_kind": "correction", "observed_pr_head": previous_head,
+            "candidate_parents": [prior_parent],
+            "prior_authorization_comment_id": result["snapshot"]["comment_id"],
+        }
+        if (any(prior_record.get(key) != value for key, value in expected.items())
+                or prior_record.get("candidate_commit") not in (None, prior_commit)):
+            raise Refusal("Prior correction authorization chain differs from Git ancestry.")
+        try:
+            snapshot = operator_authorization.authenticate(
+                runner, root, repository, int(candidate.pr["number"]), prior["comment_id"], prior_record
+            )
+        except operator_authorization.AuthorizationError as error:
+            raise Refusal(f"Prior correction operator authorization refused: {error}") from error
+        if (git_text(runner, root, "show", "-s", "--format=%P", prior_commit).split() != [prior_parent]
+                or git_text(runner, root, "rev-parse", prior_commit + "^{tree}") != prior_record["candidate_tree"]):
+            raise Refusal("Prior correction commit, parent or reviewed tree changed.")
+        prior_paths = git_text(runner, root, "diff", "--no-renames", "--name-only",
+                               prior_parent, prior_commit, "--").splitlines()
+        additions = validate_authorized_extensions(
+            runner, root, candidate, prior_protected, prior_paths, prior_record["semantic_extensions"],
+            test_tree=prior_commit,
+        )
+        validate_tree_scope(runner, root, prior_commit, prior_paths, attention,
+                            set(result["extensions"]) | set(additions))
+        floor = derive_tree_filters(runner, root, prior_commit, prior_paths, attention)
+        validate_tree_filters(runner, root, prior_commit, prior_record["required_tests"])
+        if not (set(floor) | set(result["required_tests"])) <= set(prior_record["required_tests"]):
+            raise Refusal("Prior correction authorization weakens the deterministic test floor.")
+        result = {"snapshot": snapshot, "record": prior_record, "first_parent": first,
+                  "paths": prior_paths, "extensions": dict(result["extensions"], **additions),
+                  "required_tests": sorted(set(prior_record["required_tests"]))}
+        previous_head = prior_commit
+    if previous_head != actual_head:
+        raise Refusal("Authorized correction chain does not reach the live managed Draft head.")
+    if historic_protected != protected_head:
+        load_current_reuse_observation(runner, root, candidate.pr, candidate.observation,
+                                       protected_head, repository,
+                                       validated_published_head=actual_head)
+    runner.run(["git", "fetch", "--quiet", "--no-tags", "origin",
+                f"refs/pull/{int(candidate.pr['number'])}/head"], cwd=root)
+    if git_text(runner, root, "rev-parse", "FETCH_HEAD") != actual_head:
+        raise Refusal("Managed Draft head moved during correction-chain authentication.")
+    return result
+
+
+def validate_authorized_extensions(runner: Runner, root: Path, candidate: Candidate,
+                                   protected_head: str, paths: list[str], entries: list[dict],
+                                   *, require_local_policy=False, test_tree=None) -> dict:
+    """Apply existing upstream/documentation ownership rules to authorized entries."""
+    try:
+        policy = json.loads(git_text(
+            runner, root, "show", f"{protected_head}:scripts/upstream_ownership_policy.json"
+        ))
+        if (policy.get("schemaVersion") != 1 or policy.get("defaultAutomationOwnership") != "REVIEW"
+                or not isinstance(policy.get("paths"), dict)
+                or not set(policy["paths"].values()) <= hosted_upstream.OWNERSHIP):
+            raise ValueError("Invalid protected ownership policy.")
+        if require_local_policy and hosted_upstream.load_policy(
+                root / "scripts/upstream_ownership_policy.json") != policy:
+            raise ValueError("Local policy differs from protected policy.")
+    except (OSError, ValueError, TypeError, hosted_upstream.IdentityError) as error:
+        raise Refusal("Cannot authenticate protected ownership policy.") from error
+    incoming = {
+        item.get("path") for item in candidate.observation.get("automation_changes", [])
+        if item.get("ownership") in ("FOLLOW", "REVIEW")
+        and item.get("old_ownership") != "DOWNSTREAM-OWNED"
+        and item.get("new_ownership") != "DOWNSTREAM-OWNED"
+    }
+    baseline = candidate.observation.get("comparison_baseline", "")
+    upstream = candidate.observation.get("upstream_sha", "")
+    if not all(isinstance(ref, str) and re.fullmatch(r"[0-9a-f]{40}", ref)
+               for ref in (baseline, upstream)):
+        raise Refusal("Published extension comparison identities are invalid.")
+    incoming &= set(git_text(runner, root, "diff", "--no-renames", "--name-only",
+                             baseline, upstream, "--").splitlines())
+    extensions = {}
+    for extension in entries:
+        name, kind = extension["path"], extension["kind"]
+        if name not in paths or name in extensions:
+            raise Refusal("Semantic extension does not occur uniquely in the reviewed tree.")
+        if kind == "upstream":
+            if name not in incoming or hosted_upstream.ownership(name, policy) == "DOWNSTREAM-OWNED":
+                raise Refusal("Published extension is not an authenticated incoming path.")
+        elif (kind != "documentation" or name not in policy.get("resolutionDocumentationPaths", [])
+              or policy["paths"].get(name) != "DOWNSTREAM-OWNED"):
+            raise Refusal("Published extension is not authorized resolution documentation.")
+        if test_tree:
+            validate_tree_filters(runner, root, test_tree, extension["required_tests"])
+        else:
+            validate_filter_targets(root, extension["required_tests"], paths)
+        extensions[name] = extension
+    return extensions
+
+
+def tree_test_exists(runner: Runner, root: Path, tree: str, path: str) -> bool:
+    """Check an exact test file in an immutable commit without checking it out."""
+    if (not isinstance(path, str) or not path.startswith(("server/", "src/"))
+            or not path.endswith((".test.ts", ".test.tsx")) or "\\" in path
+            or any(part in {"", ".", ".."} for part in path.split("/"))):
+        return False
+    result = runner.run(["git", "ls-tree", tree, "--", path], cwd=root, check=False)
+    if result.returncode:
+        raise Refusal("Cannot authenticate a focused test from the reviewed Git tree.")
+    return any(line == f"100644 blob {line.split()[2]}\t{path}"
+               or line == f"100755 blob {line.split()[2]}\t{path}"
+               for line in result.stdout.splitlines() if len(line.split()) >= 4)
+
+
+def validate_tree_filters(runner: Runner, root: Path, tree: str, filters: list[str]) -> None:
+    if any(not tree_test_exists(runner, root, tree, value) for value in filters):
+        raise Refusal("Focused test is absent or invalid in the reviewed Git tree.")
+
+
+def derive_tree_filters(runner: Runner, root: Path, tree: str, paths: list[str], attention: list[str]) -> list[str]:
+    if not paths:
+        raise Refusal("No semantic-resolution changes exist; publication is not needed.")
+    mapped = set()
+    for path in set(paths + attention):
+        if _is_focused_test(path):
+            candidate = path
+        elif path.startswith(("server/", "src/")) and path.endswith((".ts", ".tsx")):
+            candidate = path.rsplit(".", 1)[0] + (".test.tsx" if path.endswith(".tsx") else ".test.ts")
+        else:
+            continue
+        if tree_test_exists(runner, root, tree, candidate):
+            mapped.add(candidate)
+    return sorted(mapped)
+
+
+def validate_tree_scope(runner: Runner, root: Path, tree: str, paths: list[str],
+                        attention: list[str], extensions: set[str]) -> None:
+    attention_set = set(attention)
+    attention_filters = set(derive_tree_filters(runner, root, tree, attention, attention)) if attention else set()
+    unrelated = []
+    for path in paths:
+        if path in attention_set or path in extensions or path == ".upstream-sync/blocked-context.json":
+            continue
+        if _is_focused_test(path) and tree_test_exists(runner, root, tree, path):
+            continue
+        if path.startswith(("server/", "src/")) and path.endswith((".ts", ".tsx")):
+            mapped = set(derive_tree_filters(runner, root, tree, [path], []))
+            if mapped and mapped & attention_filters:
+                continue
+        unrelated.append(path)
+    if unrelated:
+        raise Refusal("Published resolution contains paths outside attention/test scope: " + ", ".join(unrelated))
+
+
+def authenticate_correction(runner: Runner, root: Path, candidate: Candidate,
+                            *, committed=False, repository=REPOSITORY) -> dict:
+    """Authenticate a separately authorized correction of the published merge."""
+    if not candidate.current_main or not candidate.published_proof:
+        raise Refusal("A published candidate and protected baseline must be authenticated first.")
+    path = root / RESOLUTION_HANDOFF
+    try:
+        handoff = json.loads(path.read_text(encoding="utf-8"))
+        entry = handoff["correction"]
+        record, comment_id = entry["record"], entry["comment_id"]
+        if not isinstance(record, dict) or not isinstance(comment_id, int):
+            raise ValueError("Invalid correction authorization handoff.")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise Refusal("A separate correction operator authorization is required.") from error
+    pr = candidate.pr
+    remote = pr["head"]["sha"]
+    parents_in_record = record.get("candidate_parents")
+    if not isinstance(parents_in_record, list) or len(parents_in_record) != 1:
+        raise Refusal("Correction authorization must name exactly one first parent.")
+    correction_parent = parents_in_record[0]
+    if correction_parent != remote:
+        parents = git_text(runner, root, "show", "-s", "--format=%P", correction_parent).split()
+        if parents != [remote, candidate.current_main]:
+            raise Refusal("Correction reconciliation must have exact parents [remote Draft, protected main].")
+        historical_pr = dict(pr)
+        historical = Candidate(historical_pr, candidate.observation, candidate.ci,
+                               current_main=candidate.current_main)
+        validate_reconciliation_scope(runner, root, historical, correction_parent)
+    elif not is_ancestor(runner, root, repository, candidate.current_main, remote):
+        raise Refusal("Correction requires authenticated protected-branch reconciliation.")
+    if committed:
+        commit = git_text(runner, root, "rev-parse", "HEAD")
+        parents = git_text(runner, root, "show", "-s", "--format=%P", commit).split()
+        tree = git_text(runner, root, "rev-parse", commit + "^{tree}")
+        if parents != [correction_parent] or (record.get("candidate_commit") not in (None, commit)):
+            raise Refusal("Correction commit is not the authorized single-parent descendant.")
+        paths = git_text(runner, root, "diff", "--no-renames", "--name-only", correction_parent, commit, "--").splitlines()
+        if git_text(runner, root, "status", "--porcelain=v1", "--untracked-files=all"):
+            raise Refusal("Committed correction worktree must be clean.")
+    else:
+        if git_text(runner, root, "rev-parse", "HEAD") != correction_parent:
+            raise Refusal("Correction must start at the exact published Draft head.")
+        if (git_text(runner, root, "diff", "--no-renames", "--name-only", "--")
+                or git_text(runner, root, "ls-files", "--others", "--exclude-standard")):
+            raise Refusal("Correction must be completely staged with no untracked files.")
+        tree = git_text(runner, root, "write-tree")
+        paths = git_text(runner, root, "diff", "--cached", "--no-renames", "--name-only", correction_parent, "--").splitlines()
+        if record.get("candidate_commit") is not None:
+            raise Refusal("An uncommitted correction must authorize its tree, not a future commit ID.")
+    expected = {
+        "action": "authorize", "pr_number": int(pr["number"]),
+        "episode_id": marker(pr.get("body", "")), "managed_branch": pr["head"]["ref"],
+        "protected_ref": f"refs/heads/{BASE_BRANCH}", "protected_head": candidate.current_main,
+        "observed_pr_head": remote, "upstream_target": candidate.observation.get("upstream_sha"),
+        "candidate_kind": "correction", "candidate_tree": tree, "candidate_parents": [correction_parent],
+        "prior_authorization_comment_id": candidate.published_proof["snapshot"]["comment_id"],
+    }
+    if any(record.get(key) != value for key, value in expected.items()):
+        raise Refusal("Correction authorization differs from current candidate identity or reviewed tree.")
+    try:
+        snapshot = operator_authorization.authenticate(
+            runner, root, repository, int(pr["number"]), comment_id, record
+        )
+    except operator_authorization.AuthorizationError as error:
+        raise Refusal(f"Correction operator authorization refused: {error}") from error
+    attention = sorted(set(candidate.observation.get("review_paths") or []) |
+                       set(candidate.observation.get("conflict_paths") or []))
+    added = validate_authorized_extensions(
+        runner, root, candidate, candidate.current_main, paths, record["semantic_extensions"],
+        require_local_policy=True,
+    )
+    allowed = set(candidate.published_proof["extensions"]) | set(added)
+    validate_resolution_scope(root, paths, attention, allowed)
+    derived = derive_filters(root, paths, attention)
+    validate_filter_targets(root, derived, paths)
+    filters = record["required_tests"]
+    if not (set(derived) | set(candidate.published_proof["required_tests"])) <= set(filters):
+        raise Refusal("Correction authorization would weaken the deterministic test floor.")
+    validate_filter_targets(root, filters, paths)
+    return {"snapshot": snapshot, "record": record, "tree": tree,
+            "paths": paths, "filters": filters}
+
+
+def validate_draft_extension_scope(runner: Runner, root: Path, candidate: Candidate,
+                                   extensions: set[str] | None = None) -> list[str]:
     """Require every human commit between original A and live C to stay in reviewed scope."""
     anchor = candidate.observation.get("candidate_sha")
     live_head = candidate.pr["head"]["sha"]
@@ -651,7 +1089,7 @@ def validate_draft_extension_scope(runner: Runner, root: Path, candidate: Candid
     attention = set(candidate.observation.get("review_paths") or []) | set(
         candidate.observation.get("conflict_paths") or []
     )
-    unexpected = sorted(set(paths) - attention)
+    unexpected = sorted(set(paths) - attention - (extensions or set()))
     if unexpected:
         raise Refusal(
             "Draft descendant contains unexplained paths outside original review scope: "
@@ -1109,12 +1547,15 @@ def verify_local_descendant(runner: Runner, root: Path, candidate: Candidate) ->
 
 def prepare_command(root: Path, filters: list[str], first=None, second=None, tree=None, *,
                     remote_head=None, original_candidate=None, current_main=None,
-                    reconciliation_commit=None) -> list[str]:
+                    reconciliation_commit=None, published_correction_pr=None) -> list[str]:
     def quote(value):
         return "'" + str(value).replace("'", "''") + "'"
     script = quote(root / "scripts" / "prepare-pr.ps1")
     filter_array = "@(" + ",".join(quote(value) for value in filters) + ")"
     command = f"& {script} -TestFilter {filter_array}"
+    if published_correction_pr is not None:
+        command += (f" -PublishedCorrectionPr {int(published_correction_pr)}"
+                    f" -ExpectedRemoteDraftHead {quote(remote_head)}")
     if all((first, second, tree)):
         if all((remote_head, original_candidate, current_main, reconciliation_commit)):
             command += (
@@ -1132,6 +1573,66 @@ def prepare_command(root: Path, filters: list[str], first=None, second=None, tre
     return ["powershell", "-NoProfile", "-Command", command]
 
 
+def publication_phase_correction(root: Path, runner: Runner, candidate: Candidate,
+                                 input_fn=input, repository=REPOSITORY) -> None:
+    merge_head = git_text(runner, root, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False)
+    if merge_head:
+        if merge_head != candidate.current_main:
+            raise Refusal("Active correction reconciliation targets a different protected baseline.")
+        reconciled = reconciliation_commit(runner, root, candidate)
+        print(f"Protected reconciliation {reconciled} authenticated; prepare the correction and rerun.")
+        return
+    head = git_text(runner, root, "rev-parse", "HEAD")
+    if head == candidate.pr["head"]["sha"] and not is_ancestor(
+            runner, root, repository, candidate.current_main, head):
+        begin_main_reconciliation(runner, root, candidate)
+        print("Protected reconciliation started; review it and rerun before preparing the correction.")
+        return
+    verify_local_descendant(runner, root, candidate)
+    try:
+        handoff = json.loads((root / RESOLUTION_HANDOFF).read_text(encoding="utf-8"))
+        parents = handoff["correction"]["record"]["candidate_parents"]
+        if not isinstance(parents, list) or len(parents) != 1:
+            raise ValueError("Invalid correction parent.")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise Refusal("A separate correction operator authorization is required.") from error
+    committed = head != parents[0]
+    reviewed = authenticate_correction(runner, root, candidate, committed=committed, repository=repository)
+    print("\nPublished-candidate correction plan")
+    print(f"PR: #{candidate.pr['number']} (same Draft)")
+    print(f"Reviewed tree: {reviewed['tree']}")
+    for path in reviewed["paths"]:
+        print(f"- {path}")
+    for test in reviewed["filters"]:
+        print(f"  test: {test}")
+    try:
+        approved = input_fn("\nReady to PUSH? [y/N]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        approved = ""
+    if approved != "y":
+        print("Publication cancelled; nothing was committed or pushed.")
+        return
+    refreshed = classify_dependencies(runner, root, open_candidates(runner, root, repository), repository)
+    matches = [item for item in refreshed if int(item.pr["number"]) == int(candidate.pr["number"])]
+    if len(matches) != 1 or matches[0].state != "Ready for published correction":
+        raise Refusal("Published candidate no longer has authenticated dependency proof.")
+    current = matches[0]
+    if (current.pr["head"]["sha"] != candidate.pr["head"]["sha"]
+            or current.current_main != candidate.current_main
+            or current.published_proof != candidate.published_proof):
+        raise Refusal("Published candidate or operator authorization changed after review.")
+    refreshed_review = authenticate_correction(runner, root, current, committed=committed, repository=repository)
+    if refreshed_review != reviewed:
+        raise Refusal("Correction authorization, scope or tree changed after review.")
+    if not committed:
+        runner.run(["git", "diff", "--cached", "--check"], cwd=root)
+        runner.run(["git", "commit", "-m", "fix: correct managed upstream candidate"], cwd=root)
+    authenticate_correction(runner, root, current, committed=True, repository=repository)
+    runner.run(prepare_command(root, reviewed["filters"],
+                               published_correction_pr=int(current.pr["number"]),
+                               remote_head=current.pr["head"]["sha"]), cwd=root)
+
+
 def select_candidate(candidates: list[Candidate], requested: int | None, input_fn=input) -> Candidate | None:
     if not candidates:
         print("No open Upstream Sync attention candidates.")
@@ -1139,7 +1640,8 @@ def select_candidate(candidates: list[Candidate], requested: int | None, input_f
     print(render_candidates(candidates))
     selectable = [candidate for candidate in candidates
                   if candidate.state in {"Ready for resolution", "Independent",
-                                         "Ready for protected-branch reconciliation"}]
+                                         "Ready for protected-branch reconciliation",
+                                         "Ready for published correction"}]
     if requested is not None:
         matches = [candidate for candidate in candidates if int(candidate.pr["number"]) == requested]
         if len(matches) != 1:
@@ -1175,6 +1677,8 @@ def publication_phase(root: Path, runner: Runner, candidate: Candidate, input_fn
     repository = authenticate_downstream_repository(repository)
     if candidate.state.startswith("Waiting on") or candidate.state in {"Superseded", "Dependency ambiguous"}:
         raise Refusal(f"Candidate is {candidate.state}; semantic publication is not currently actionable.")
+    if candidate.state == "Ready for published correction":
+        return publication_phase_correction(root, runner, candidate, input_fn, repository)
     resolution_first_parent = candidate.pr["head"]["sha"]
     native_conflict = bool(candidate.observation.get("conflict_paths"))
     if candidate.current_main:
@@ -1453,6 +1957,20 @@ def selected_output(number: int, root: Path, candidate: Candidate, runner: Runne
     run_url = observation.get("run_url")
     ci = candidate.ci
     checkout(runner, root, pr["head"]["ref"], pr["head"]["sha"])
+    if candidate.state == "Ready for published correction":
+        reconciliation = "No protected reconciliation is required."
+        if not is_ancestor(runner, root, REPOSITORY, candidate.current_main, pr["head"]["sha"]):
+            begin_main_reconciliation(runner, root, candidate)
+            reconciliation = "Protected reconciliation started; review it and rerun."
+        output = root / ".logs" / "upstream-resolution" / f"pr-{number}" / "codex-prompt.md"
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(
+            "Authenticated published candidate. Prepare and stage the exact correction, "
+            "obtain separate operator authorization, then rerun the resolver.\n",
+            encoding="utf-8", newline="\n",
+        )
+        return (f"Authenticated published candidate checked out. {reconciliation}\n"
+                f"Read `{output.relative_to(root).as_posix()}` before preparing the correction."), output
     draft_extension_paths = validate_draft_extension_scope(runner, root, candidate)
     if candidate.state == "Ready for protected-branch reconciliation":
         reconciled = begin_main_reconciliation(runner, root, candidate)
@@ -1515,6 +2033,8 @@ def execute(number: int, root: Path, runner: Runner) -> tuple[str, Path]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--pr", type=int)
+    parser.add_argument("--verify-published-correction", type=int)
+    parser.add_argument("--verified-test-filter", action="append", default=[])
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     try:
@@ -1526,6 +2046,22 @@ def main() -> int:
         candidates = classify_dependencies(
             runner, root, open_candidates(runner, root, repository), repository
         )
+        if args.verify_published_correction is not None:
+            if args.pr is not None or dirty:
+                raise Refusal("Correction publication verification requires a clean committed tree.")
+            matches = [item for item in candidates
+                       if int(item.pr["number"]) == args.verify_published_correction]
+            if len(matches) != 1 or matches[0].state != "Ready for published correction":
+                raise Refusal("Published correction dependency authentication failed before push.")
+            candidate = matches[0]
+            if candidate.pr["head"]["ref"] != branch or not candidate.pr.get("draft"):
+                raise Refusal("Published correction PR branch or Draft state changed.")
+            verified = authenticate_correction(runner, root, candidate, committed=True, repository=repository)
+            if (not args.verified_test_filter
+                    or set(args.verified_test_filter) != set(verified["filters"])):
+                raise Refusal("Publication validation filters do not match the authorized deterministic test plan.")
+            print("Published correction authorization reauthenticated immediately before publication.")
+            return 0
         current = [candidate for candidate in candidates if candidate.pr["head"]["ref"] == branch]
         if current:
             if args.pr is not None and int(current[0].pr["number"]) != args.pr:
