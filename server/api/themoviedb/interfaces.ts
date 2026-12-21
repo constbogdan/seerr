@@ -1,3 +1,22 @@
+/** Base movie/TV response, without appended details; provider fields may be missing. */
+export interface TmdbMediaSummary {
+  id: number;
+  title?: string;
+  name?: string;
+  original_title?: string;
+  original_name?: string;
+  overview?: string;
+  release_date?: string;
+  first_air_date?: string;
+  original_language?: string;
+  genres?: { id: number; name?: string }[];
+  vote_average?: number;
+  vote_count?: number;
+  popularity?: number;
+  poster_path?: string;
+  backdrop_path?: string;
+}
+
 interface TmdbMediaResult {
   id: number;
   media_type: string;

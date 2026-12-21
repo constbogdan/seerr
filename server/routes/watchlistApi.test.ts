@@ -1142,14 +1142,14 @@ describe('Artwork resource and projection boundaries', () => {
     }
   });
 
-  it('reuses the existing TMDB transport cache and passes its deadline signal', async () => {
+  it('reuses the TMDB cache without binding shared transport to a page signal', async () => {
     mock.restoreAll();
     const client = new TheMovieDb();
     const transport = client as unknown as {
       axios: {
         get: (
           url: string,
-          options: { signal: AbortSignal }
+          options: { signal?: AbortSignal }
         ) => Promise<unknown>;
       };
     };
@@ -1172,7 +1172,7 @@ describe('Artwork resource and projection boundaries', () => {
     const [url, options] = http.mock.calls[0].arguments;
     assert.equal(url, '/movie/918273');
     assert.ok(options);
-    assert.equal(options.signal, controller.signal);
+    assert.equal(options.signal, undefined);
   });
 
   it('bounds concurrency while completing a full page', async () => {

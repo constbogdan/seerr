@@ -5,6 +5,8 @@ interface PendingRequest<T> {
   work: () => Promise<T>;
   resolve: (value: T) => void;
   reject: (reason: unknown) => void;
+  signal?: AbortSignal;
+  cancel?: () => void;
 }
 
 export interface BoundedRequestCoordinatorOptions {
@@ -45,7 +47,7 @@ export class BoundedRequestCoordinator {
     this.now = options.now ?? Date.now;
   }
 
-  public schedule<T>(work: () => Promise<T>): Promise<T> {
+  public schedule<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     if (this.closed) {
       return Promise.reject(
         new BoundedRequestQueueClosedError('Request coordinator is closed')
@@ -57,8 +59,19 @@ export class BoundedRequestCoordinator {
       );
     }
 
+    if (signal?.aborted) return Promise.reject(new Error('Request cancelled'));
+
     return new Promise<T>((resolve, reject) => {
-      this.pending.push({ work, resolve, reject } as PendingRequest<unknown>);
+      const request: PendingRequest<T> = { work, resolve, reject, signal };
+      request.cancel = () => {
+        const index = this.pending.indexOf(request as PendingRequest<unknown>);
+        if (index < 0) return;
+        this.pending.splice(index, 1);
+        signal?.removeEventListener('abort', request.cancel!);
+        reject(new Error('Request cancelled'));
+      };
+      signal?.addEventListener('abort', request.cancel, { once: true });
+      this.pending.push(request as PendingRequest<unknown>);
       this.drain();
     });
   }
@@ -69,7 +82,10 @@ export class BoundedRequestCoordinator {
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     const error = new BoundedRequestQueueClosedError(reason);
-    this.pending.splice(0).forEach(({ reject }) => reject(error));
+    this.pending.splice(0).forEach(({ reject, signal, cancel }) => {
+      if (cancel) signal?.removeEventListener('abort', cancel);
+      reject(error);
+    });
   }
 
   public stats() {
@@ -117,6 +133,8 @@ export class BoundedRequestCoordinator {
       }
       const request = this.pending.shift();
       if (!request) return;
+      if (request.cancel)
+        request.signal?.removeEventListener('abort', request.cancel);
       this.active += 1;
       this.starts.push(current);
       void request

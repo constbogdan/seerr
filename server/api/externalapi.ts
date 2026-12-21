@@ -23,9 +23,17 @@ export interface ExternalAPIOptions {
   };
   inFlight?: Map<string, Promise<unknown>>;
   requestCoordinator?: {
-    schedule<T>(work: () => Promise<T>): Promise<T>;
+    schedule<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T>;
   };
 }
+
+type SharedRequest = {
+  consumers: number;
+  started: boolean;
+  cancelQueued: AbortController;
+};
+
+const sharedRequests = new WeakMap<Promise<unknown>, SharedRequest>();
 
 class ExternalAPI {
   protected axios: AxiosInstance;
@@ -71,8 +79,13 @@ class ExternalAPI {
     endpoint: string,
     config?: AxiosRequestConfig,
     ttl?: number,
-    options?: { cache?: CacheStore; transform?: (data: T) => T }
+    options?: {
+      cache?: CacheStore;
+      transform?: (data: T) => T;
+      signal?: AbortSignal;
+    }
   ): Promise<T> {
+    if (options?.signal?.aborted) throw new Error('Catalog request cancelled');
     const cache = options?.cache ?? this.cache;
     const cacheKey = this.serializeCacheKey(endpoint, {
       ...config?.params,
@@ -84,9 +97,15 @@ class ExternalAPI {
     }
 
     const existing = this.inFlight?.get(cacheKey) as Promise<T> | undefined;
-    if (existing) return existing;
+    if (existing) return this.consume(existing, cacheKey, options?.signal);
 
+    const shared: SharedRequest = {
+      consumers: 0,
+      started: false,
+      cancelQueued: new AbortController(),
+    };
     const request = async () => {
+      shared.started = true;
       const response = await this.axios.get<T>(endpoint, config);
       const data = options?.transform
         ? options.transform(response.data)
@@ -99,16 +118,49 @@ class ExternalAPI {
       return data;
     };
     const pending = this.requestCoordinator
-      ? this.requestCoordinator.schedule(request)
+      ? this.requestCoordinator.schedule(request, shared.cancelQueued.signal)
       : request();
+    sharedRequests.set(pending, shared);
     this.inFlight?.set(cacheKey, pending);
-    try {
-      return await pending;
-    } finally {
+    const cleanup = () => {
       if (this.inFlight?.get(cacheKey) === pending) {
         this.inFlight.delete(cacheKey);
       }
-    }
+    };
+    void pending.then(cleanup, cleanup);
+    return this.consume(pending, cacheKey, options?.signal);
+  }
+
+  private consume<T>(
+    pending: Promise<T>,
+    cacheKey: string,
+    signal?: AbortSignal
+  ): Promise<T> {
+    const shared = sharedRequests.get(pending);
+    if (shared) shared.consumers++;
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const finish = (success: boolean, value: unknown) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', cancel);
+        if (shared && --shared.consumers === 0 && !shared.started) {
+          if (this.inFlight?.get(cacheKey) === pending)
+            this.inFlight.delete(cacheKey);
+          shared.cancelQueued.abort();
+        }
+        if (success) resolve(value as T);
+        else reject(value);
+      };
+      const cancel = () =>
+        finish(false, new Error('Catalog request cancelled'));
+      signal?.addEventListener('abort', cancel, { once: true });
+      void pending.then(
+        (value) => finish(true, value),
+        (error) => finish(false, error)
+      );
+      if (signal?.aborted) cancel();
+    });
   }
 
   protected async post<T>(

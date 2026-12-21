@@ -1,5 +1,16 @@
 # Seerr downstream handoff
 
+## Stage 4B shared catalog foundation (local candidate)
+
+The local candidate extracts public typed TMDB metadata and bounded page
+enrichment from Watchlist, retaining the existing Watchlist routes and wrapper.
+See [Watchlist](WATCHLIST.md#shared-public-catalog-enrichment) for source
+precedence, locale, independent cancellation and optional selected-header logos.
+Fresh integration, persisted facts and its eligibility redesign are not part of
+this candidate; preserve provider error classification and last-known-good
+freshness when implementing that separate stage. This note does not indicate
+publication, deployment or production acceptance.
+
 ## Managed Draft waiting-proof alignment
 
 The local resolver maintenance candidate accepts a newer hosted

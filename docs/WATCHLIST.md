@@ -25,11 +25,42 @@ a reason to remove a saved title. Existing clients may ignore these additive
 fields, and older servers may omit them.
 Missing individual images are null. Title, original added date, owner, ordering,
 filtered totals and pagination are preserved. Only the selected page is enriched,
-with typed-title deduplication, at most three concurrent lookups, a three-second
-page deadline and abort signals. Queued work stops on expiry; late metadata does
-not change the returned page. Lookups reuse the existing TMDB cache and bounded
+with typed-title deduplication, at most three concurrent lookups and a three-second
+page deadline. Queued page work stops on expiry; late metadata does not change the
+returned page. Cancellation removes a queued provider request when its last
+consumer detaches, without disrupting another consumer. An active transport can
+finish under the existing provider timeout and populate the cache. Lookups reuse the existing TMDB cache and bounded
 transport, fetch no credits/trailer fallback, and project no private user,
 playback or request data. Plex reads ignore this option and remain unchanged.
+
+## Shared public catalog enrichment
+
+`server/lib/mediaEnrichment.ts` maps an explicitly typed TMDB Movie or TV
+identity and an existing list, base-detail or full-detail observation into a
+small public catalog projection. The mapper validates the provider identity and
+fields, preserving unknown separately from valid zero and empty genres. Query
+facts, including Animation and Documentary classifications, can be extracted
+without an artwork request. Observation freshness must be supplied by the
+caller; a cache hit must not be relabelled as a new provider observation.
+
+`enrichCatalogPage` enriches only a caller-selected set of rows, retains row
+order and duplicates, reuses supplied fields before fetching, and shares bounded
+base requests through the existing TMDB cache and coordinator. Existing
+source-field values win. Localized titles, overviews and artwork from a different
+locale are not reused as the requested locale. The caller supplies its effective
+display locale; Watchlist retains the configured Seerr locale. Provider failures
+remain optional and can be classified by a consumer without treating a timeout
+as confirmed absence. Do not include personal or request data in this projection.
+
+`getWatchlistArtwork` remains a compatibility wrapper around the neutral
+`getMediaSummary`; neither requests appended details. Optional selected-header
+logos use `resolveCatalogLogo` and a separate cached `/images` provider request
+unless a suitable image payload is already available. Selection prefers the
+requested language, then English, then language-neutral artwork; missing logos
+leave text fallback to the client. No existing Watchlist route requests logos,
+and no image bytes or new public API are introduced. Fresh can later map its
+verified matching observations and enrich only selected page identities; its
+current filtering and persistence are unchanged.
 
 To list **all** personal saved titles, clients must explicitly use
 `owner=me&category=all&sort=added_desc&watched=all&libraryStatus=any` on
