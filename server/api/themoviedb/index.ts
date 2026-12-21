@@ -14,6 +14,7 @@ import type {
   TmdbKeyword,
   TmdbKeywordSearchResponse,
   TmdbLanguage,
+  TmdbMediaSummary,
   TmdbMovieDetails,
   TmdbMovieResult,
   TmdbNetwork,
@@ -149,6 +150,7 @@ const TMDB_MAX_PENDING_REQUESTS = 200;
 const TMDB_MAX_REQUEST_STARTS_PER_SECOND = 50;
 
 const tmdbInFlight = new Map<string, Promise<unknown>>();
+
 export const tmdbRequestCoordinator = new BoundedRequestCoordinator({
   maxConcurrency: TMDB_MAX_CONCURRENCY,
   maxPending: TMDB_MAX_PENDING_REQUESTS,
@@ -407,31 +409,84 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
     }
   };
 
-  // Public catalog metadata only; shares the existing cache/queue and supports
-  // the optional Watchlist page deadline without fetching credits or trailers.
+  // Public base metadata only. The shared transport is deliberately not tied
+  // to a single caller's signal: an identical request may serve another caller.
+  // Queued work is removed only after its last shared consumer detaches.
+  public getMediaSummary = (
+    mediaType: 'movie' | 'tv',
+    tmdbId: number,
+    signal?: AbortSignal,
+    language: string = this.locale
+  ): Promise<TmdbMediaSummary> => {
+    if (
+      !Number.isSafeInteger(tmdbId) ||
+      tmdbId <= 0 ||
+      !['movie', 'tv'].includes(mediaType)
+    ) {
+      return Promise.reject(new Error('Invalid catalog identity'));
+    }
+    if (signal?.aborted)
+      return Promise.reject(new Error('Catalog request cancelled'));
+    const validate = (data: TmdbMediaSummary) => {
+      if (
+        !data ||
+        data.id !== tmdbId ||
+        ('media_type' in data && data.media_type !== mediaType)
+      ) {
+        throw new Error('Invalid catalog response identity');
+      }
+      return data;
+    };
+    const request = this.get<TmdbMediaSummary>(
+      `/${mediaType}/${tmdbId}`,
+      { params: { language } },
+      43200,
+      { transform: validate, signal }
+    ).then(validate);
+    return request;
+  };
+
+  /** Optional images request for selected headers, never implicit in summary retrieval. */
+  public getMediaImages = (
+    mediaType: 'movie' | 'tv',
+    tmdbId: number,
+    language: string,
+    signal?: AbortSignal
+  ): Promise<unknown> => {
+    if (
+      !Number.isSafeInteger(tmdbId) ||
+      tmdbId <= 0 ||
+      !['movie', 'tv'].includes(mediaType)
+    ) {
+      return Promise.reject(new Error('Invalid catalog identity'));
+    }
+    if (signal?.aborted)
+      return Promise.reject(new Error('Catalog request cancelled'));
+    const baseLanguage = language.split('-')[0].toLowerCase();
+    const languages = [...new Set([baseLanguage, 'en', 'null'])].join(',');
+    return this.get<{ id: number }>(
+      `/${mediaType}/${tmdbId}/images`,
+      {
+        params: { language: baseLanguage, include_image_language: languages },
+      },
+      43200,
+      {
+        signal,
+        transform: (data) => {
+          if (!data || data.id !== tmdbId)
+            throw new Error('Invalid catalog image identity');
+          return data;
+        },
+      }
+    );
+  };
+
+  // Compatibility wrapper for existing Watchlist callers.
   public getWatchlistArtwork = (
     mediaType: 'movie' | 'tv',
     tmdbId: number,
     signal: AbortSignal
-  ): Promise<
-    Pick<
-      TmdbMovieDetails,
-      | 'id'
-      | 'poster_path'
-      | 'backdrop_path'
-      | 'overview'
-      | 'genres'
-      | 'vote_average'
-      | 'vote_count'
-    > &
-      Partial<Pick<TmdbMovieDetails, 'release_date'>> &
-      Partial<Pick<TmdbTvDetails, 'first_air_date'>>
-  > =>
-    this.get(
-      `/${mediaType}/${tmdbId}`,
-      { params: { language: this.locale }, signal },
-      43200
-    );
+  ) => this.getMediaSummary(mediaType, tmdbId, signal);
 
   public getMovie = async ({
     movieId,

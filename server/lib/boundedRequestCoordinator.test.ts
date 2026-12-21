@@ -67,4 +67,39 @@ describe('BoundedRequestCoordinator', () => {
     gate.resolve(1);
     assert.equal(await active, 1);
   });
+
+  it('removes cancelled queued work, permits recovery after saturation and lets active work finish', async () => {
+    const coordinator = new BoundedRequestCoordinator({
+      maxConcurrency: 1,
+      maxPending: 2,
+    });
+    const gate = deferred<number>();
+    const runningSignal = new AbortController();
+    const active = coordinator.schedule(
+      () => gate.promise,
+      runningSignal.signal
+    );
+    const controller = new AbortController();
+    let abandonedStarted = false;
+    const abandoned = coordinator.schedule(async () => {
+      abandonedStarted = true;
+      return 2;
+    }, controller.signal);
+    const survivor = coordinator.schedule(async () => 3);
+    await assert.rejects(
+      coordinator.schedule(async () => 4),
+      BoundedRequestQueueFullError
+    );
+    controller.abort();
+    await assert.rejects(abandoned, /cancelled/);
+    const recovered = coordinator.schedule(async () => 5);
+    runningSignal.abort();
+    gate.resolve(1);
+    assert.deepEqual(
+      await Promise.all([active, survivor, recovered]),
+      [1, 3, 5]
+    );
+    assert.equal(abandonedStarted, false);
+    assert.equal(coordinator.stats().pending, 0);
+  });
 });
