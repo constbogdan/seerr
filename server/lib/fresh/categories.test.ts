@@ -14,6 +14,7 @@ import { FreshEngine } from '@server/lib/fresh/engine';
 import { matchFreshIdentity } from '@server/lib/fresh/matching';
 import { AddFreshCategories1790000000051 as PostgresMigration } from '@server/migration/postgres/1790000000051-AddFreshCategories';
 import { AddFreshCategories1790000000051 } from '@server/migration/sqlite/1790000000051-AddFreshCategories';
+import { AddFreshQueryFacts1794666034617 } from '@server/migration/sqlite/1794666034617-AddFreshQueryFacts';
 import {
   createFixtureDatabase,
   fixtureNow,
@@ -552,6 +553,8 @@ describe('Fresh category additive migrations', () => {
       );
       const migration = new AddFreshCategories1790000000051();
       await migration.up(runner);
+      const queryFactsMigration = new AddFreshQueryFacts1794666034617();
+      await queryFactsMigration.up(runner);
       const row = (await runner.query('SELECT * FROM fresh_discovery'))[0];
       assert.equal(row.isAnimation, null);
       assert.equal(row.isDocumentary, null);
@@ -560,6 +563,7 @@ describe('Fresh category additive migrations', () => {
         (await database.driver.createSchemaBuilder().log()).upQueries,
         []
       );
+      await queryFactsMigration.down(runner);
       await migration.down(runner);
       const restored = (await runner.query('SELECT * FROM fresh_discovery'))[0];
       assert.equal(restored.discoveredAt, row.discoveredAt);

@@ -14,6 +14,7 @@ export const buildFreshPopulationQuery = (
     mediaType?: 'movie' | 'tv';
     category?: 'animation' | 'documentary';
     identities?: FreshIdentity[];
+    withFacts?: boolean;
   } = {}
 ) => {
   const query = database
@@ -40,6 +41,40 @@ export const buildFreshPopulationQuery = (
     )
     .groupBy('discovery.mediaType')
     .addGroupBy('discovery.tmdbId');
+  if (options.withFacts) {
+    // The title anchor may predate the visibility window; a recent season
+    // event nevertheless reactivates it. The unique event identity prevents
+    // multiplying grouped rows.
+    query
+      .leftJoin(
+        FreshDiscovery,
+        'anchor',
+        `anchor."sourceKey" = discovery."sourceKey" AND anchor."mediaType" = discovery."mediaType" AND anchor."tmdbId" = discovery."tmdbId" AND anchor."eventKey" = CASE WHEN discovery."mediaType" = 'movie' THEN 'movie' ELSE 'series' END`
+      )
+      .addSelect('anchor.voteAverage', 'voteAverage')
+      .addSelect('anchor.voteCount', 'voteCount')
+      .addSelect('anchor.genreIds', 'genreIds')
+      .addSelect('anchor.originalLanguage', 'originalLanguage')
+      .addSelect('anchor.matchesContentFilters', 'matchesContentFilters')
+      .addSelect('anchor.contentFilterFingerprint', 'contentFilterFingerprint')
+      .addSelect('anchor.metadataUnavailableAt', 'metadataUnavailableAt')
+      .addSelect('anchor.metadataUpdatedAt', 'metadataUpdatedAt')
+      .addSelect('anchor.metadataAttempts', 'metadataAttempts')
+      .addSelect('anchor.isAnimation', 'isAnimation')
+      .addSelect('anchor.isDocumentary', 'isDocumentary')
+      .addGroupBy('anchor.voteAverage')
+      .addGroupBy('anchor.voteCount')
+      .addGroupBy('anchor.genreIds')
+      .addGroupBy('anchor.originalLanguage')
+      .addGroupBy('anchor.matchesContentFilters')
+      .addGroupBy('anchor.contentFilterFingerprint')
+      .addGroupBy('anchor.metadataUnavailableAt');
+    query
+      .addGroupBy('anchor.metadataUpdatedAt')
+      .addGroupBy('anchor.metadataAttempts')
+      .addGroupBy('anchor.isAnimation')
+      .addGroupBy('anchor.isDocumentary');
+  }
   if (options.mediaType)
     query.andWhere('discovery.mediaType = :mediaType', {
       mediaType: options.mediaType,

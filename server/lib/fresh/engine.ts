@@ -19,6 +19,12 @@ import {
   freshSourceKey,
   normalizeFreshTitle,
 } from '@server/lib/fresh/normalize';
+import {
+  evaluateFreshContentFilters,
+  freshContentFilterFingerprint,
+  type FreshQueryFacts,
+} from '@server/lib/fresh/queryFacts';
+import { refreshFreshQueryFacts } from '@server/lib/fresh/queryFactsRefresh';
 import type { FreshRunResult } from '@server/lib/fresh/types';
 import type { TmdbCollectionMembershipObservation } from '@server/lib/libraryCollectionMembership';
 import { movieCollectionMembership } from '@server/lib/movieCollectionMembership';
@@ -28,6 +34,7 @@ import { createHash } from 'crypto';
 import type { DataSource, EntityManager } from 'typeorm';
 
 const DAY = 86_400_000;
+class FreshExecutionCancelled extends Error {}
 export { freshSourceKey } from '@server/lib/fresh/normalize';
 const retryDelay = (attempt: number) =>
   [1, 5, 30, 120, 720][Math.min(Math.max(attempt - 1, 0), 4)] * 60_000;
@@ -35,7 +42,7 @@ const retryDelay = (attempt: number) =>
 export interface FreshEngineDependencies {
   database: DataSource;
   autobrr: (settings: FreshSettings) => Pick<Autobrr, 'page' | 'filter'>;
-  tmdb: FreshIdentityProvider;
+  tmdb: FreshIdentityProvider & Partial<Pick<TheMovieDb, 'getMediaSummary'>>;
   now: () => Date;
   pagesPerRun?: number;
   workPerRun?: number;
@@ -49,6 +56,8 @@ export interface FreshEngineDependencies {
 /** One bounded pipeline; limits apply per execution, never to total history. */
 export class FreshEngine {
   private cancelled = false;
+  private superseded = false;
+  private metadataAbort = new AbortController();
   private deadline = Infinity;
   constructor(
     private readonly dependencies: FreshEngineDependencies = {
@@ -61,10 +70,19 @@ export class FreshEngine {
 
   cancel(): void {
     this.cancelled = true;
+    this.metadataAbort.abort();
+  }
+
+  /** Configuration changes must not commit a fetched page for the old source. */
+  invalidateSettings(): void {
+    this.superseded = true;
+    this.cancel();
   }
 
   async run(settings: FreshSettings): Promise<FreshRunResult> {
     this.cancelled = false;
+    this.superseded = false;
+    this.metadataAbort = new AbortController();
     this.deadline = Date.now() + (this.dependencies.budgetMs ?? 120000);
     const result: FreshRunResult = {
       ingested: 0,
@@ -89,6 +107,7 @@ export class FreshEngine {
       try {
         const source = this.dependencies.autobrr(settings);
         const filter = await source.filter(settings.filterId);
+        if (this.superseded) throw new FreshExecutionCancelled();
         if (filter.id !== settings.filterId || filter.enabled === false)
           throw new Error('invalid_filter');
         const filterYears = JSON.stringify(filter.years);
@@ -105,7 +124,11 @@ export class FreshEngine {
           Date.now() < this.deadline
         )
           await this.captureLateApprovals(source, settings, state, result);
-      } catch {
+      } catch (error) {
+        if (error instanceof FreshExecutionCancelled || this.cancelled) {
+          result.cancelled = true;
+          return result;
+        }
         result.sourceFailed = true;
         state.attempts += 1;
         state.nextAttemptAt = new Date(
@@ -121,6 +144,25 @@ export class FreshEngine {
       }
     }
     if (!this.cancelled) await this.resolve(settings, state, result);
+    if (
+      !this.cancelled &&
+      this.dependencies.tmdb.getMediaSummary &&
+      Date.now() < this.deadline
+    ) {
+      const metadata = await refreshFreshQueryFacts({
+        database: this.dependencies.database,
+        settings,
+        provider: { getMediaSummary: this.dependencies.tmdb.getMediaSummary },
+        now: this.dependencies.now(),
+        signal: this.metadataAbort.signal,
+        canContinue: () => !this.cancelled && Date.now() < this.deadline,
+        backfillLimit: 100,
+      });
+      logger.info('Fresh query metadata batch completed', {
+        label: 'Fresh',
+        ...metadata,
+      });
+    }
     result.backfillComplete = state.backfillComplete;
     result.cancelled = this.cancelled;
     logger.info('Fresh sync completed', { label: 'Fresh', ...result });
@@ -166,6 +208,7 @@ export class FreshEngine {
     ) {
       const cursor = Number(state.scanCursor ?? 0);
       const page = await source.page({ id: settings.filterId }, cursor);
+      if (this.superseded) throw new FreshExecutionCancelled();
       this.validatePage(page, cursor);
       // Freeze the range head while older pages are captured. New arrivals are
       // picked up after this range commits, including across process restarts.
@@ -238,6 +281,7 @@ export class FreshEngine {
           state.filterYears === next.filterYears;
         if (!unchanged)
           await manager.getRepository(FreshSourceState).save(next);
+        if (this.superseded) throw new FreshExecutionCancelled();
       });
       result.ingested += inserted;
       Object.assign(state, next);
@@ -257,6 +301,7 @@ export class FreshEngine {
     const cursor = Number(state.approvalCursor ?? state.checkpoint ?? 0);
     if (!cursor) return;
     const page = await source.page({ id: settings.filterId }, cursor);
+    if (this.superseded) throw new FreshExecutionCancelled();
     this.validatePage(page, cursor);
     let inserted = 0;
     const next = new FreshSourceState({
@@ -269,6 +314,7 @@ export class FreshEngine {
           inserted++;
       if (state.approvalCursor !== next.approvalCursor)
         await manager.getRepository(FreshSourceState).save(next);
+      if (this.superseded) throw new FreshExecutionCancelled();
     });
     result.ingested += inserted;
     Object.assign(state, next);
@@ -333,7 +379,9 @@ export class FreshEngine {
     manager: EntityManager,
     work: FreshWork,
     settings: FreshSettings,
-    classification?: FreshClassification
+    classification?: FreshClassification & {
+      queryObservation?: { facts: FreshQueryFacts; observedAt: Date };
+    }
   ): Promise<void> {
     if (!work.tmdbId || !work.canonicalTitle)
       throw new Error('invalid_identity');
@@ -350,13 +398,32 @@ export class FreshEngine {
         eventKey,
       };
       const existing = await repository.findOneBy(identity);
+      const staleClassification =
+        !!(
+          existing?.metadataUpdatedAt || existing?.metadataPartialObservedAt
+        ) &&
+        (!classification?.queryObservation ||
+          (existing?.metadataUpdatedAt &&
+            classification.queryObservation.observedAt <
+              existing.metadataUpdatedAt) ||
+          (existing?.metadataPartialObservedAt &&
+            classification.queryObservation.observedAt <
+              existing.metadataPartialObservedAt));
       const flags =
         eventKey === freshTitleAnchor(work.mediaType) && classification
           ? {
               isAnimation:
-                classification.isAnimation ?? existing?.isAnimation ?? null,
+                (staleClassification
+                  ? existing?.isAnimation
+                  : classification.isAnimation) ??
+                existing?.isAnimation ??
+                null,
               isDocumentary:
-                classification.isDocumentary ?? existing?.isDocumentary ?? null,
+                (staleClassification
+                  ? existing?.isDocumentary
+                  : classification.isDocumentary) ??
+                existing?.isDocumentary ??
+                null,
             }
           : {};
       // During descending backfill, earlier evidence may arrive later. Move
@@ -385,6 +452,102 @@ export class FreshEngine {
         await repository.update(existing.id, flags);
       }
     }
+    // Identity verification has already fetched this evidence. Do not fetch it
+    // again, and never let an older cache replay replace a newer observation.
+    const observation = classification?.queryObservation;
+    if (observation) {
+      const { facts, observedAt } = observation;
+      const complete =
+        facts.genreIds !== null &&
+        facts.originalLanguage !== null &&
+        facts.voteAverage !== null &&
+        facts.voteCount !== null;
+      if (!complete) {
+        const anchor = await repository.findOneByOrFail({
+          sourceKey: work.sourceKey,
+          mediaType: work.mediaType,
+          tmdbId: work.tmdbId,
+          eventKey: freshTitleAnchor(work.mediaType),
+        });
+        if (
+          (anchor.metadataUpdatedAt && anchor.metadataUpdatedAt > observedAt) ||
+          (anchor.metadataPartialObservedAt &&
+            anchor.metadataPartialObservedAt > observedAt)
+        )
+          return;
+        const merged = {
+          genreIds: facts.genreIds ?? anchor.genreIds,
+          originalLanguage: facts.originalLanguage ?? anchor.originalLanguage,
+          voteAverage: facts.voteAverage ?? anchor.voteAverage,
+          voteCount: facts.voteCount ?? anchor.voteCount,
+        };
+        await repository
+          .createQueryBuilder()
+          .update()
+          .set({
+            ...merged,
+            matchesContentFilters: evaluateFreshContentFilters(
+              merged,
+              settings
+            ),
+            contentFilterFingerprint: freshContentFilterFingerprint(settings),
+            metadataUnavailableAt: null,
+            metadataPartialObservedAt: observedAt,
+            metadataRetryAt: new Date(
+              this.dependencies.now().getTime() + 5 * 60000
+            ),
+          })
+          .where('id = :id', { id: anchor.id })
+          .andWhere(
+            anchor.metadataUpdatedAt
+              ? '"metadataUpdatedAt" = :previous'
+              : '"metadataUpdatedAt" IS NULL',
+            { previous: anchor.metadataUpdatedAt }
+          )
+          .andWhere(
+            anchor.metadataPartialObservedAt
+              ? '"metadataPartialObservedAt" = :previousPartial'
+              : '"metadataPartialObservedAt" IS NULL',
+            { previousPartial: anchor.metadataPartialObservedAt }
+          )
+          .execute();
+        return;
+      }
+      await repository
+        .createQueryBuilder()
+        .update()
+        .set({
+          genreIds: facts.genreIds,
+          originalLanguage: facts.originalLanguage,
+          voteAverage: facts.voteAverage,
+          voteCount: facts.voteCount,
+          metadataUpdatedAt: observedAt,
+          metadataPartialObservedAt: null,
+          metadataRetryAt: null,
+          metadataAttempts: null,
+          metadataUnavailableAt: null,
+          matchesContentFilters: evaluateFreshContentFilters(facts, settings),
+          contentFilterFingerprint: freshContentFilterFingerprint(settings),
+        })
+        .where(
+          '"sourceKey" = :sourceKey AND "mediaType" = :mediaType AND "tmdbId" = :tmdbId AND "eventKey" = :eventKey',
+          {
+            sourceKey: work.sourceKey,
+            mediaType: work.mediaType,
+            tmdbId: work.tmdbId,
+            eventKey: freshTitleAnchor(work.mediaType),
+          }
+        )
+        .andWhere(
+          '("metadataUpdatedAt" IS NULL OR "metadataUpdatedAt" <= :observedAt)',
+          { observedAt }
+        )
+        .andWhere(
+          '("metadataPartialObservedAt" IS NULL OR "metadataPartialObservedAt" <= :observedAt)',
+          { observedAt }
+        )
+        .execute();
+    }
   }
 
   private async resolve(
@@ -393,14 +556,22 @@ export class FreshEngine {
     result: FreshRunResult
   ): Promise<void> {
     const repository = this.dependencies.database.getRepository(FreshWork);
+    const now = this.dependencies.now();
     const due = await repository
       .createQueryBuilder('work')
       .where('work.sourceKey = :sourceKey', { sourceKey: state.sourceKey })
       .andWhere('work.outcome IN (:...outcomes)', {
         outcomes: ['pending', 'retry'],
       })
+      .andWhere(
+        'work.firstObservedAt >= :cutoff AND work.firstObservedAt <= :activeNow',
+        {
+          cutoff: new Date(now.getTime() - settings.freshVisibilityDays * DAY),
+          activeNow: now,
+        }
+      )
       .andWhere('(work.nextAttemptAt IS NULL OR work.nextAttemptAt <= :now)', {
-        now: this.dependencies.now(),
+        now,
       })
       .orderBy('work.firstObservedAt', 'ASC')
       .addOrderBy('work.id', 'ASC')
@@ -421,6 +592,7 @@ export class FreshEngine {
           () => !this.cancelled && Date.now() < this.deadline
         );
       } catch {
+        if (this.cancelled || Date.now() >= this.deadline) break;
         work.outcome = 'retry';
         work.lastError = 'metadata_unavailable_or_invalid';
         work.nextAttemptAt = new Date(
@@ -437,16 +609,23 @@ export class FreshEngine {
           });
         continue;
       }
+      if (this.cancelled || Date.now() >= this.deadline) break;
       work.outcome = match.kind;
       work.lastError = match.kind === 'incomplete' ? 'search_truncated' : null;
       work.nextAttemptAt = null;
       if (match.kind === 'resolved') {
         work.tmdbId = match.id;
         work.canonicalTitle = match.title;
-        await this.dependencies.database.transaction(async (manager) => {
-          await this.discover(manager, work, settings, match);
-          await manager.getRepository(FreshWork).save(work);
-        });
+        try {
+          await this.dependencies.database.transaction(async (manager) => {
+            await this.discover(manager, work, settings, match);
+            await manager.getRepository(FreshWork).save(work);
+            if (this.cancelled) throw new FreshExecutionCancelled();
+          });
+        } catch (error) {
+          if (error instanceof FreshExecutionCancelled) break;
+          throw error;
+        }
         result.resolved++;
         if (work.mediaType === 'movie' && match.collectionMembership) {
           try {

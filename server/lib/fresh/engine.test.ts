@@ -69,6 +69,150 @@ describe('Fresh V2 durable sync', () => {
     assert.equal(await database.getRepository(FreshDiscovery).count(), 1);
   });
 
+  it('persists verified query facts from the same matching observation without another provider call', async () => {
+    const tmdb = fixtureProvider();
+    let calls = 0;
+    tmdb.getMovie = async ({ movieId, onObservation }) => {
+      calls++;
+      onObservation?.(fixtureNow.getTime());
+      return {
+        id: movieId,
+        title: `Movie ${movieId}`,
+        genres: [{ id: 16, name: 'Animation' }],
+        original_language: 'en',
+        vote_average: 0,
+        vote_count: 0,
+      } as never;
+    };
+    await engine([fixtureRelease(1)], { tmdb }).run({
+      ...fixtureSettings,
+      excludeGenreIds: [16],
+    });
+    const anchor = await database
+      .getRepository(FreshDiscovery)
+      .findOneByOrFail({ tmdbId: 1 });
+    assert.equal(calls, 1);
+    assert.deepEqual(anchor.genreIds, [16]);
+    assert.equal(anchor.voteAverage, 0);
+    assert.equal(anchor.voteCount, 0);
+    assert.equal(anchor.matchesContentFilters, false);
+    assert.equal(
+      anchor.metadataUpdatedAt?.toISOString(),
+      fixtureNow.toISOString()
+    );
+    assert.match(anchor.contentFilterFingerprint ?? '', /^[a-f0-9]{64}$/);
+  });
+
+  it('does not refetch the just-verified identity in the metadata worker', async () => {
+    let summaries = 0;
+    const tmdb = {
+      ...fixtureProvider(),
+      getMediaSummary: async () => {
+        summaries++;
+        throw new Error('duplicate summary lookup');
+      },
+    };
+    let details = 0;
+    tmdb.getMovie = async ({ movieId, onObservation }) => {
+      details++;
+      onObservation?.(fixtureNow.getTime());
+      return {
+        id: movieId,
+        title: `Movie ${movieId}`,
+        genres: [],
+        original_language: 'en',
+        vote_average: 7,
+        vote_count: 100,
+      } as never;
+    };
+    const result = await engine([fixtureRelease(1)], { tmdb }).run(
+      fixtureSettings
+    );
+    assert.equal(result.resolved, 1);
+    assert.equal(details, 1);
+    assert.equal(summaries, 0);
+    assert.equal(
+      (
+        await database
+          .getRepository(FreshDiscovery)
+          .findOneByOrFail({ tmdbId: 1 })
+      ).voteCount,
+      100
+    );
+  });
+
+  it('uses sufficient partial matching facts without immediately refetching or fabricating freshness', async () => {
+    let summaries = 0;
+    const tmdb = {
+      ...fixtureProvider(),
+      getMediaSummary: async () => {
+        summaries++;
+        throw new Error('unexpected immediate lookup');
+      },
+    };
+    tmdb.getMovie = async ({ movieId, onObservation }) => {
+      onObservation?.(fixtureNow.getTime());
+      return { id: movieId, title: `Movie ${movieId}`, genres: [] } as never;
+    };
+    const settings = { ...fixtureSettings, excludeGenreIds: [16] };
+    await engine([fixtureRelease(1)], { tmdb }).run(settings);
+    const anchor = await database
+      .getRepository(FreshDiscovery)
+      .findOneByOrFail({ tmdbId: 1 });
+    assert.deepEqual(anchor.genreIds, []);
+    assert.equal(anchor.matchesContentFilters, true);
+    assert.equal(anchor.metadataUpdatedAt, null);
+    assert.ok(anchor.metadataRetryAt && anchor.metadataRetryAt > fixtureNow);
+    assert.equal(summaries, 0);
+  });
+
+  it('does not replace a newer persisted observation with older cached matching evidence', async () => {
+    const sourceKey = (
+      await import('@server/lib/fresh/normalize')
+    ).freshSourceKey(fixtureSettings);
+    await database.getRepository(FreshDiscovery).save(
+      new FreshDiscovery({
+        sourceKey,
+        mediaType: 'movie',
+        tmdbId: 1,
+        eventKey: 'movie',
+        title: 'Movie 1',
+        discoveredAt: fixtureNow,
+        visibleUntil: fixtureNow,
+        genreIds: [18],
+        originalLanguage: 'en',
+        voteAverage: 8,
+        voteCount: 200,
+        metadataUpdatedAt: fixtureNow,
+        isAnimation: false,
+        isDocumentary: false,
+      })
+    );
+    const tmdb = fixtureProvider();
+    tmdb.getMovie = async ({ movieId, onObservation }) => {
+      onObservation?.(fixtureNow.getTime() - 86400000);
+      return {
+        id: movieId,
+        title: 'Movie 1',
+        genres: [{ id: 16, name: 'Animation' }],
+        original_language: 'en',
+        vote_average: 3,
+        vote_count: 10,
+      } as never;
+    };
+    await engine([fixtureRelease(1)], { tmdb }).run(fixtureSettings);
+    const anchor = await database
+      .getRepository(FreshDiscovery)
+      .findOneByOrFail({ tmdbId: 1 });
+    assert.deepEqual(anchor.genreIds, [18]);
+    assert.equal(anchor.voteCount, 200);
+    assert.equal(anchor.isAnimation, false);
+    assert.equal(
+      anchor.metadataUpdatedAt?.toISOString(),
+      fixtureNow.toISOString()
+    );
+  });
+
   it('traverses all history over multiple executions and restarts without early checkpoint completion', async () => {
     const releases = Array.from({ length: 8 }, (_, index) =>
       fixtureRelease(8 - index)
@@ -103,22 +247,26 @@ describe('Fresh V2 durable sync', () => {
     );
   });
 
-  it('records arbitrarily old approved media without release-age admission or ingestion-time clocks', async () => {
+  it('retains expired source evidence without routine identity requests or changing its original clock', async () => {
     const observedAt = Date.parse('2010-01-01T00:00:00Z');
-    await engine([fixtureRelease(1, { observedAt, year: 1995 })]).run(
+    const tmdb = fixtureProvider();
+    let lookups = 0;
+    tmdb.getMovie = async () => {
+      lookups++;
+      throw new Error('must not fetch expired identity');
+    };
+    await engine([fixtureRelease(1, { observedAt, year: 1995 })], { tmdb }).run(
       fixtureSettings
     );
-    const discovery = await database
-      .getRepository(FreshDiscovery)
-      .findOneByOrFail({ tmdbId: 1 });
+    const work = await database
+      .getRepository(FreshWork)
+      .findOneByOrFail({ title: 'Movie 1' });
     assert.equal(
-      discovery.discoveredAt.toISOString(),
+      work.firstObservedAt.toISOString(),
       '2010-01-01T00:00:00.000Z'
     );
-    assert.equal(
-      discovery.visibleUntil.toISOString(),
-      '2010-01-08T00:00:00.000Z'
-    );
+    assert.equal(lookups, 0);
+    assert.equal(await database.getRepository(FreshDiscovery).count(), 0);
   });
 
   it('captures new arrivals after an interrupted frozen-head backfill', async () => {
@@ -343,6 +491,36 @@ describe('Fresh V2 durable sync', () => {
     );
     assert.equal(await database.getRepository(FreshSourceState).count(), 0);
   });
+  it('does not persist a matched identity when cancellation occurs during its provider request', async () => {
+    let begin!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => {
+      begin = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tmdb = fixtureProvider();
+    tmdb.getMovie = async ({ movieId }) => {
+      begin();
+      await gate;
+      return { id: movieId, title: 'Movie 1' } as never;
+    };
+    const sync = engine([fixtureRelease(1)], { tmdb });
+    const running = sync.run(fixtureSettings);
+    await started;
+    sync.cancel();
+    release();
+    const result = await running;
+    assert.equal(result.cancelled, true);
+    assert.equal(result.resolved, 0);
+    assert.equal(await database.getRepository(FreshDiscovery).count(), 0);
+    assert.equal(
+      (await database.getRepository(FreshWork).findOneByOrFail({ id: 1 }))
+        .outcome,
+      'pending'
+    );
+  });
   it('bounds and sanitizes metadata warnings during an outage', async () => {
     const warnings: unknown[] = [];
     mock.method(logger, 'warn', (...args: unknown[]) => {
@@ -393,6 +571,32 @@ describe('Fresh V2 durable sync', () => {
     );
     await engine(releases).run(fixtureSettings);
     assert.equal(await database.getRepository(FreshWork).count(), 4);
+  });
+  it('does not commit an old source page when settings are superseded during its fetch', async () => {
+    const releases = [fixtureRelease(2), fixtureRelease(1)];
+    const sync: FreshEngine = engine(releases, {
+      autobrr: () => ({
+        filter: async () => ({ id: 7, name: 'Fresh', years: [] }),
+        page: async (_filter, cursor) => {
+          const page = fixturePage(releases, cursor);
+          sync.invalidateSettings();
+          return page;
+        },
+      }),
+    });
+    const result = await sync.run(fixtureSettings);
+    assert.equal(result.cancelled, true);
+    assert.equal(await database.getRepository(FreshWork).count(), 0);
+    assert.equal(
+      (
+        await database
+          .getRepository(FreshSourceState)
+          .findOneByOrFail({ id: 1 })
+      ).checkpoint,
+      null
+    );
+    await engine(releases).run(fixtureSettings);
+    assert.equal(await database.getRepository(FreshWork).count(), 2);
   });
   it('does not advance a checkpoint after invalid page ordering', async () => {
     const release = fixtureRelease(1);

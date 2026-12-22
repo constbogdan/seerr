@@ -1,14 +1,14 @@
 import {
-  FRESH_FILTER_MAX_ITEMS,
-  FreshFilterSnapshots,
-  selectFreshSnapshotRows,
-} from '@server/lib/fresh/filterSnapshot';
-import {
   freshPresentationKey,
   type FreshProviderPresentation,
   type resolveFreshPresentationOutcomes,
 } from '@server/lib/fresh/presentation';
 import { fixtureSettings } from '@server/test/freshFixtures';
+import {
+  FRESH_FILTER_MAX_ITEMS,
+  FreshFilterSnapshots,
+  selectFreshSnapshotRows,
+} from '@server/test/freshLegacySnapshot';
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 

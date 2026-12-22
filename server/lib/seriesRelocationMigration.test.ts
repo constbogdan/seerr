@@ -19,7 +19,7 @@ describe('Series relocation migration', () => {
     try {
       await database.initialize();
       const applied = await database.runMigrations();
-      assert.equal(applied.at(-1)?.name, 'AddMediaPlexRatingKeys1794666022028');
+      assert.equal(applied.at(-1)?.name, 'AddFreshQueryFacts1794666034617');
       const runner = database.createQueryRunner();
       assert.equal(await runner.hasTable('series_relocation_execution'), true);
       const table = await runner.getTable('series_relocation_execution');
@@ -32,6 +32,7 @@ describe('Series relocation migration', () => {
       );
       assert.deepEqual(await database.query('PRAGMA foreign_key_check'), []);
 
+      await database.undoLastMigration(); // Fresh query facts
       await database.undoLastMigration(); // Plex rating keys
       await database.undoLastMigration(); // Similar Collections
       await database.undoLastMigration(); // Movie collection observations

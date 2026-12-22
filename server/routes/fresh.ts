@@ -7,34 +7,34 @@ import type {
 import { FRESH_PAGE_SIZE } from '@server/constants/fresh';
 import dataSource from '@server/datasource';
 import Media from '@server/entity/Media';
+import { resolveFreshCatalogPresentation } from '@server/lib/fresh/catalogPresentation';
 import { hasFreshContentFilters } from '@server/lib/fresh/contentFilters';
-import {
-  FRESH_FILTER_MAX_ITEMS,
-  FreshFilterSnapshots,
-  isFreshMetricSort,
-  selectFreshSnapshotRows,
-} from '@server/lib/fresh/filterSnapshot';
 import { buildFreshPopulationQuery } from '@server/lib/fresh/population';
 import {
   freshPresentationKey,
-  resolveFreshPresentationOutcomes,
+  type FreshProviderPresentation,
 } from '@server/lib/fresh/presentation';
+import { freshContentFilterFingerprint } from '@server/lib/fresh/queryFacts';
 import freshService from '@server/lib/fresh/service';
-import type { FreshSort } from '@server/lib/fresh/types';
+import { isFreshMetricSort, type FreshSort } from '@server/lib/fresh/types';
 import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
 import { mapMovieResult, mapTvResult } from '@server/models/Search';
 import { Router } from 'express';
 
+const defaultFreshPresentation = (
+  rows: Parameters<typeof resolveFreshCatalogPresentation>[0],
+  locale: string
+) => resolveFreshCatalogPresentation(rows, locale);
+
 export const createFreshRoutes = ({
   database = dataSource,
   settings: readSettings = () => getSettings().fresh,
   status: readStatus = () => freshService.status(),
-  presentation: present = resolveFreshPresentationOutcomes,
+  presentation: present = defaultFreshPresentation,
   related: relatedMedia = Media.getRelatedMedia.bind(Media),
 } = {}) => {
   const freshRoutes = Router();
-  const snapshots = new FreshFilterSnapshots();
   freshRoutes.get('/', async (req, res, next) => {
     let stage = 'settings';
     const category = req.query.category;
@@ -45,7 +45,9 @@ export const createFreshRoutes = ({
     )
       return next({ status: 400, message: 'Invalid Fresh category.' });
     try {
-      const settings = readSettings();
+      // Freeze the source, window and filter inputs for this response even if
+      // an administrator updates the shared settings object while it awaits.
+      const settings = structuredClone(readSettings());
       stage = 'status';
       const status = await readStatus();
       const page = Math.max(
@@ -58,65 +60,146 @@ export const createFreshRoutes = ({
           totalPages: 0,
           totalResults: 0,
           results: [],
-          status,
+          status: {
+            status: status.status,
+            refreshing: status.refreshing,
+            backfillComplete: status.backfillComplete,
+            itemCount: 0,
+            // Required by released Mosaic clients; reserved, not a work count.
+            pendingWork: 0,
+          },
         });
       const now = new Date();
       stage = 'population_count';
       const query = buildFreshPopulationQuery(database, settings, now, {
-        mediaType:
-          req.query.mediaType === 'movie' || req.query.mediaType === 'tv'
-            ? req.query.mediaType
-            : undefined,
-        category: category as 'animation' | 'documentary' | undefined,
+        withFacts: true,
       });
-      const count = await database
-        .createQueryBuilder()
-        .select('COUNT(*)', 'count')
-        .from(`(${query.getQuery()})`, 'feed')
-        .setParameters(query.getParameters())
-        .getRawOne<{ count: string | number }>();
-      let totalResults = Number(count?.count ?? 0);
+      const mediaType =
+        req.query.mediaType === 'movie' || req.query.mediaType === 'tv'
+          ? req.query.mediaType
+          : undefined;
+      const scope = (alias: string) =>
+        [
+          ...(mediaType ? [`${alias}."mediaType" = :browseMediaType`] : []),
+          ...(category
+            ? [
+                `${alias}."${category === 'animation' ? 'isAnimation' : 'isDocumentary'}" = :classified`,
+              ]
+            : []),
+        ].join(' AND ') || '1 = 1';
       const sort: FreshSort =
         req.query.sort === 'oldest' || isFreshMetricSort(req.query.sort)
           ? req.query.sort
           : 'freshest';
-      const requiresSnapshot =
-        hasFreshContentFilters(settings) || isFreshMetricSort(sort);
-      if (requiresSnapshot && totalResults > FRESH_FILTER_MAX_ITEMS)
-        throw new Error('fresh_filter_population_limit');
+      const filtered = hasFreshContentFilters(settings);
+      const fingerprint = freshContentFilterFingerprint(settings);
+      const eligible = database
+        .createQueryBuilder()
+        .select('population.*')
+        .from('population', 'population');
+      if (filtered)
+        eligible.where(
+          'population."contentFilterFingerprint" = :fingerprint AND population."matchesContentFilters" = :matches',
+          { fingerprint, matches: true }
+        );
+      const browsable = database
+        .createQueryBuilder()
+        .select('eligible.*')
+        .from('eligible', 'eligible')
+        .where(scope('eligible'));
+      const uncertain = filtered
+        ? '("contentFilterFingerprint" IS NULL OR "contentFilterFingerprint" != :fingerprint OR "matchesContentFilters" IS NULL)'
+        : '1 = 0';
+      const totals = database
+        .createQueryBuilder()
+        .select('COUNT(*)', 'totalResults')
+        .addSelect('(SELECT COUNT(*) FROM eligible)', 'itemCount')
+        .addSelect(
+          `(SELECT COUNT(*) FROM population WHERE ${scope('population')} AND ${uncertain} AND "metadataUpdatedAt" IS NULL AND "metadataAttempts" IS NULL AND "metadataUnavailableAt" IS NULL)`,
+          'unattemptedResults'
+        )
+        .from('browsable', 'browsable');
       stage = 'population_query';
-      const population = await query
-        .orderBy('"discoveredAt"', sort === 'oldest' ? 'ASC' : 'DESC')
-        .addOrderBy('discovery.mediaType', 'ASC')
-        .addOrderBy('discovery.tmdbId', 'ASC')
-        .offset(requiresSnapshot ? 0 : (page - 1) * FRESH_PAGE_SIZE)
-        .limit(requiresSnapshot ? FRESH_FILTER_MAX_ITEMS : FRESH_PAGE_SIZE)
+      const selected = database
+        .createQueryBuilder()
+        .select('browsable.*')
+        .from('browsable', 'browsable');
+      if (isFreshMetricSort(sort)) {
+        const column =
+          sort === 'vote_average' ? '"voteAverage"' : '"voteCount"';
+        selected
+          .orderBy(`CASE WHEN ${column} IS NULL THEN 1 ELSE 0 END`, 'ASC')
+          .addOrderBy(column, 'DESC')
+          .addOrderBy('"discoveredAt"', 'DESC');
+      } else
+        selected.orderBy('"discoveredAt"', sort === 'oldest' ? 'ASC' : 'DESC');
+      selected
+        .addOrderBy('"mediaType"', 'ASC')
+        .addOrderBy('"tmdbId"', 'ASC')
+        .offset((page - 1) * FRESH_PAGE_SIZE)
+        .limit(FRESH_PAGE_SIZE);
+      // One SQL statement gives the count and selected page the same database
+      // snapshot without holding a transaction while provider work runs.
+      const responseQuery = database
+        .createQueryBuilder()
+        .addCommonTableExpression(query, 'population')
+        .addCommonTableExpression(eligible, 'eligible')
+        .addCommonTableExpression(browsable, 'browsable')
+        .select('selected.*')
+        .addSelect('summary."totalResults"', 'totalResults')
+        .addSelect('summary."itemCount"', 'itemCount')
+        .addSelect('summary."unattemptedResults"', 'unattemptedResults')
+        .from(`(${totals.getQuery()})`, 'summary')
+        .leftJoin(`(${selected.getQuery()})`, 'selected', '1 = 1')
+        .setParameters({
+          ...query.getParameters(),
+          fingerprint,
+          matches: true,
+          browseMediaType: mediaType,
+          classified: true,
+        });
+      if (isFreshMetricSort(sort)) {
+        const column =
+          sort === 'vote_average'
+            ? 'selected."voteAverage"'
+            : 'selected."voteCount"';
+        responseQuery
+          .orderBy(`CASE WHEN ${column} IS NULL THEN 1 ELSE 0 END`, 'ASC')
+          .addOrderBy(column, 'DESC')
+          .addOrderBy('selected."discoveredAt"', 'DESC');
+      } else
+        responseQuery.orderBy(
+          'selected."discoveredAt"',
+          sort === 'oldest' ? 'ASC' : 'DESC'
+        );
+      const result = await responseQuery
+        .addOrderBy('selected."mediaType"', 'ASC')
+        .addOrderBy('selected."tmdbId"', 'ASC')
         .getRawMany<{
           mediaType: 'movie' | 'tv';
           tmdbId: number;
           discoveredAt: Date | string;
           title: string;
+          voteAverage: number | null;
+          voteCount: number | string | null;
+          genreIds: string | null;
+          originalLanguage: string | null;
+          totalResults: number | string;
+          itemCount: number | string;
+          unattemptedResults: number | string;
         }>();
-      let rows = population;
-      let snapshotPresentation;
-      if (requiresSnapshot) {
-        stage = 'snapshot';
-        if (population.length !== totalResults)
-          throw new Error('fresh_filter_population_changed');
-        const snapshot = await snapshots.evaluate(
-          population,
-          settings,
-          req.locale ?? 'en',
-          present
-        );
-        const eligible = selectFreshSnapshotRows(population, snapshot, sort);
-        totalResults = eligible.length;
-        rows = eligible.slice(
-          (page - 1) * FRESH_PAGE_SIZE,
-          page * FRESH_PAGE_SIZE
-        );
-        snapshotPresentation = snapshot.presentations;
-      }
+      const totalResults = Number(result[0]?.totalResults ?? 0);
+      const itemCount = Number(result[0]?.itemCount ?? 0);
+      // Avoid presenting an initializing dataset as an authoritative empty
+      // result during a running job. An unresolved record must not keep the
+      // feed unavailable indefinitely after that bounded job ends.
+      if (
+        status.refreshing &&
+        totalResults === 0 &&
+        Number(result[0]?.unattemptedResults ?? 0) > 0
+      )
+        throw new Error('fresh_filter_metadata_unavailable');
+      const rows = result.filter((item) => item.tmdbId != null);
       stage = 'presentation_and_related';
       const [related, presentations] = await Promise.all([
         relatedMedia(
@@ -124,10 +207,9 @@ export const createFreshRoutes = ({
           rows.map(({ tmdbId, mediaType }) => ({ tmdbId, mediaType })),
           { includeActiveRequest: true }
         ),
-        snapshotPresentation ??
-          present(rows, req.locale ?? 'en').then(
-            (outcome) => outcome.presentations
-          ),
+        present(rows, req.locale ?? 'en')
+          .then((outcome) => outcome.presentations)
+          .catch(() => new Map<string, FreshProviderPresentation>()),
       ]);
       stage = 'response_mapping';
       const results = rows.map((item) => {
@@ -143,9 +225,12 @@ export const createFreshRoutes = ({
           original_language: '',
           overview: '',
           popularity: 0,
-          vote_average: 0,
-          vote_count: 0,
           ...presentation,
+          // Display the same snapshot used for SQL ordering. A presentation
+          // response must not silently change this page's ranked metrics.
+          vote_average:
+            item.voteAverage === null ? 0 : Number(item.voteAverage),
+          vote_count: item.voteCount === null ? 0 : Number(item.voteCount),
         };
         const result =
           item.mediaType === 'movie'
@@ -184,7 +269,14 @@ export const createFreshRoutes = ({
         totalPages: Math.ceil(totalResults / FRESH_PAGE_SIZE),
         totalResults,
         results,
-        status,
+        status: {
+          status: status.status,
+          refreshing: status.refreshing,
+          backfillComplete: status.backfillComplete,
+          itemCount,
+          // Required by released Mosaic clients; reserved, not a work count.
+          pendingWork: 0,
+        },
       });
     } catch (error) {
       const code = error instanceof Error ? error.message : '';

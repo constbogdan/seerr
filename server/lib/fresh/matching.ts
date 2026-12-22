@@ -9,10 +9,15 @@ import {
   type FreshClassification,
 } from '@server/lib/fresh/categories';
 import { normalizeFreshTitle } from '@server/lib/fresh/normalize';
+import type { FreshQueryFacts } from '@server/lib/fresh/queryFacts';
 import {
   parseTmdbCollectionMembership,
   type TmdbCollectionMembershipObservation,
 } from '@server/lib/libraryCollectionMembership';
+import {
+  catalogQueryFacts,
+  mapCatalogMetadata,
+} from '@server/lib/mediaEnrichment';
 
 export type FreshIdentityProvider = Pick<
   TheMovieDb,
@@ -29,6 +34,7 @@ export type FreshMatch =
       id: number;
       title: string;
       collectionMembership?: TmdbCollectionMembershipObservation;
+      queryObservation?: { facts: FreshQueryFacts; observedAt: Date };
     } & FreshClassification)
   | { kind: 'no_match' | 'ambiguous' | 'incomplete' };
 const SEARCH_PAGES = 3;
@@ -52,10 +58,14 @@ export const matchFreshIdentity = async (
   checkBudget();
   const verify = async (id: number): Promise<FreshMatch> => {
     checkBudget();
+    let observedAt: number | undefined;
+    const onObservation = (time: number | undefined) => {
+      observedAt = time;
+    };
     const details =
       work.mediaType === 'movie'
-        ? await provider.getMovie({ movieId: id })
-        : await provider.getTvShow({ tvId: id });
+        ? await provider.getMovie({ movieId: id, onObservation })
+        : await provider.getTvShow({ tvId: id, onObservation });
     const title =
       work.mediaType === 'movie'
         ? 'title' in details
@@ -72,11 +82,38 @@ export const matchFreshIdentity = async (
       title.length > 300
     )
       throw new Error('invalid_identity');
+    const metadata = mapCatalogMetadata(
+      { mediaType: work.mediaType, tmdbId: id },
+      'en',
+      details
+    );
+    const mappedFacts = metadata && catalogQueryFacts(metadata);
+    const facts = mappedFacts && {
+      ...mappedFacts,
+      originalLanguage:
+        mappedFacts.originalLanguage &&
+        /^[a-z]{2}$/.test(mappedFacts.originalLanguage)
+          ? mappedFacts.originalLanguage
+          : null,
+    };
+    const queryObservation =
+      facts &&
+      (facts.genreIds !== null ||
+        facts.originalLanguage !== null ||
+        facts.voteAverage !== null ||
+        facts.voteCount !== null) &&
+      observedAt !== undefined &&
+      Number.isFinite(observedAt) &&
+      observedAt > 0 &&
+      observedAt <= Date.now()
+        ? { facts, observedAt: new Date(observedAt) }
+        : undefined;
     return {
       kind: 'resolved',
       id,
       title,
       ...classifyFreshGenres(details.genres),
+      ...(queryObservation ? { queryObservation } : {}),
       ...(work.mediaType === 'movie' &&
       Object.prototype.hasOwnProperty.call(details, 'belongs_to_collection')
         ? {

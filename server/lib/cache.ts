@@ -63,7 +63,8 @@ export interface CacheStats {
 
 export interface CacheStore {
   get<T>(key: string): T | undefined;
-  set<T>(key: string, value: T, ttl?: number): boolean;
+  set<T>(key: string, value: T, ttl?: number, observedAt?: number): boolean;
+  getObservedAt?(key: string): number | undefined;
   del(key: string): number;
   getTtl(key: string): number | undefined;
   getStats(): CacheStats;
@@ -103,6 +104,7 @@ interface LruEntry {
   value: unknown;
   ksize: number;
   vsize: number;
+  observedAt?: number;
 }
 
 class LruCacheStore implements CacheStore {
@@ -142,11 +144,17 @@ class LruCacheStore implements CacheStore {
     return structuredClone(entry.value) as T;
   }
 
-  public set<T>(key: string, value: T, ttl?: number): boolean {
+  public set<T>(
+    key: string,
+    value: T,
+    ttl?: number,
+    observedAt?: number
+  ): boolean {
     const entry: LruEntry = {
       value: structuredClone(value),
       ksize: keyLength(key),
       vsize: valueLength(value),
+      observedAt,
     };
 
     // A ttl of 0 means the entry never expires.
@@ -160,6 +168,10 @@ class LruCacheStore implements CacheStore {
 
   public del(key: string): number {
     return this.cache.delete(key) ? 1 : 0;
+  }
+
+  public getObservedAt(key: string): number | undefined {
+    return this.cache.peek(key)?.observedAt;
   }
 
   public getTtl(key: string): number | undefined {

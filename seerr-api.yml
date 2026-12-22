@@ -2351,6 +2351,23 @@ components:
         lastRefresh: { type: string, format: date-time }
         checkpoint: { type: string }
         error: { type: string }
+    FreshBrowsingStatus:
+      type: object
+      required: [status, refreshing, backfillComplete, itemCount, pendingWork]
+      properties:
+        status:
+          type: string
+          enum: [disabled, preparing, refreshing, ready, stale, unavailable]
+        refreshing: { type: boolean }
+        backfillComplete: { type: boolean }
+        itemCount:
+          type: integer
+          minimum: 0
+          description: Eligible catalog size before optional browsing filters.
+        pendingWork:
+          type: integer
+          enum: [0]
+          description: Reserved compatibility value; not a synchronization work count or completion indicator.
     FreshResult:
       oneOf:
         - allOf:
@@ -2395,7 +2412,7 @@ components:
           items:
             $ref: '#/components/schemas/FreshResult'
         status:
-          $ref: '#/components/schemas/FreshStatus'
+          $ref: '#/components/schemas/FreshBrowsingStatus'
     PersonResult:
       type: object
       properties:
@@ -8491,14 +8508,16 @@ paths:
     get:
       summary: Get Fresh media
       description: >-
-        Returns discovered Fresh media with native Seerr media state. Administrator
-        content filters apply to the full visibility-eligible population before
-        totals and pagination. Rating/vote sorts order the complete qualifying
-        population by the selected metric descending (missing/invalid/zero last),
-        First Seen descending, then media type and TMDB ID ascending. Filtered or
-        metric-sorted metadata evaluation is bounded to 5000
-        typed identities and two minutes checked between batches; incomplete or
-        busy evaluation returns 503, never partial filtered totals.
+        Returns eligible Fresh media with native Seerr media state. Status itemCount
+        counts the eligible catalog before optional browsing filters; totalResults
+        counts the selected subset. Filtering, sorting, totals and pagination use
+        local database facts. Rating and vote sorts place missing values last;
+        ties use First Seen descending, media type and TMDB ID ascending. When
+        administrative filtering requires missing facts, unresolved titles are
+        temporarily withheld while established results remain available. An
+        initializing feed or retrieval failure can return 503. Membership uses the
+        same local eligibility rules. Detailed synchronization diagnostics remain
+        available through the administrator settings status endpoint.
       tags:
         - search
       parameters:

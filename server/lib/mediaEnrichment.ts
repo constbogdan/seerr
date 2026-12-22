@@ -17,6 +17,9 @@ export type CatalogMetadata = {
   popularity: number | null;
   posterPath: string | null;
   backdropPath: string | null;
+  originCountries: string[] | null;
+  adult: boolean | null;
+  video: boolean | null;
 };
 
 export type CatalogField = Exclude<
@@ -131,6 +134,13 @@ export const mapCatalogMetadata = (
     popularity: nonnegative(input.popularity),
     posterPath: image(input.poster_path),
     backdropPath: image(input.backdrop_path),
+    originCountries:
+      Array.isArray(input.origin_country) &&
+      input.origin_country.every((value) => typeof value === 'string')
+        ? input.origin_country
+        : null,
+    adult: typeof input.adult === 'boolean' ? input.adult : null,
+    video: typeof input.video === 'boolean' ? input.video : null,
   };
 };
 
@@ -205,6 +215,9 @@ const fields: CatalogField[] = [
   'popularity',
   'posterPath',
   'backdropPath',
+  'originCountries',
+  'adult',
+  'video',
 ];
 
 /** A bounded page: identical typed identities share work, but rows and order survive. */

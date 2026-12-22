@@ -2,6 +2,7 @@ import FreshDiscovery from '@server/entity/FreshDiscovery';
 import FreshSourceState from '@server/entity/FreshSourceState';
 import FreshWork from '@server/entity/FreshWork';
 import { SynchronizationPolicy } from '@server/job/synchronizationPolicy';
+import backgroundDatabaseWriteCoordinator from '@server/lib/backgroundDatabaseWriteCoordinator';
 import { freshSourceKey } from '@server/lib/fresh/engine';
 import {
   FreshService,
@@ -254,6 +255,103 @@ describe('Fresh V2 coordination and containment', () => {
       await new Promise((resolve) => setImmediate(resolve));
       assert.equal(calls, 0);
     } finally {
+      await database.destroy();
+    }
+  });
+  it('cancels a running sync for a semantic settings change but not reordered equivalent filters', async () => {
+    const database = await createFixtureDatabase();
+    let begin!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => {
+      begin = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let cancels = 0;
+    const engine = {
+      cancel: () => {
+        cancels++;
+      },
+      run: async () => {
+        begin();
+        await gate;
+        return {
+          ingested: 0,
+          examined: 0,
+          resolved: 0,
+          skipped: 0,
+          retried: 0,
+          backfillComplete: true,
+          sourceFailed: false,
+          cancelled: true,
+        };
+      },
+    };
+    try {
+      const service = new FreshService(
+        engine,
+        database,
+        new SynchronizationPolicy('normal')
+      );
+      service.configure({ ...fixtureSettings, excludeGenreIds: [16, 99] });
+      const running = service.sync();
+      await started;
+      service.configure({ ...fixtureSettings, excludeGenreIds: [99, 16, 99] });
+      assert.equal(cancels, 0);
+      service.configure({
+        ...fixtureSettings,
+        excludeGenreIds: [99],
+        minimumTmdbVotes: 100,
+      });
+      assert.equal(cancels, 1);
+      release();
+      await running;
+    } finally {
+      release();
+      await database.destroy();
+    }
+  });
+  it('does not start a queued sync after its settings have been superseded', async () => {
+    const database = await createFixtureDatabase();
+    let release!: () => void;
+    let begin!: () => void;
+    const held = new Promise<void>((resolve) => {
+      begin = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const blocker = backgroundDatabaseWriteCoordinator.runExclusive(
+      async () => {
+        begin();
+        await gate;
+      }
+    );
+    let runs = 0;
+    try {
+      await held;
+      const service = new FreshService(
+        {
+          cancel: () => undefined,
+          run: async () => {
+            runs++;
+            throw new Error('superseded sync must not start');
+          },
+        },
+        database,
+        new SynchronizationPolicy('normal')
+      );
+      service.configure(fixtureSettings);
+      const running = service.sync();
+      service.configure({ ...fixtureSettings, filterId: 8 });
+      release();
+      await blocker;
+      await running;
+      assert.equal(runs, 0);
+    } finally {
+      release();
+      await blocker;
       await database.destroy();
     }
   });

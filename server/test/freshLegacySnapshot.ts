@@ -11,7 +11,7 @@ import type { FreshSort } from '@server/lib/fresh/types';
 import type { FreshSettings } from '@server/lib/settings';
 import { createHash } from 'crypto';
 
-// Request-scoped evaluation, not a sync job or persistent metadata projection.
+// Test-only preserved baseline for controlled before/after comparisons.
 export const FRESH_FILTER_MAX_ITEMS = 5000;
 const BATCH_SIZE = 20;
 const SNAPSHOT_TTL_MS = 60_000;

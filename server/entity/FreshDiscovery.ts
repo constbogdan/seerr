@@ -32,6 +32,49 @@ export default class FreshDiscovery {
     | boolean
     | null = null;
 
+  // Query evidence is stored only on movie/series anchors. A missing value is
+  // unknown, not the presentation API's empty-list or zero fallback.
+  @Column({
+    type: 'text',
+    nullable: true,
+    transformer: {
+      to: (value: number[] | null) =>
+        value == null ? null : JSON.stringify(value),
+      from: (value: string | null) =>
+        value == null ? null : (JSON.parse(value) as number[]),
+    },
+  })
+  public genreIds: number[] | null = null;
+  @Column({ type: 'varchar', length: 16, nullable: true })
+  public originalLanguage: string | null = null;
+  @Column({ type: 'double precision', nullable: true })
+  public voteAverage: number | null = null;
+  @Column({
+    type: 'bigint',
+    nullable: true,
+    transformer: {
+      to: (value: number | null) => value,
+      from: (value: string | number | null) =>
+        value == null ? null : Number(value),
+    },
+  })
+  public voteCount: number | null = null;
+  @DbAwareColumn({ type: 'datetime', nullable: true })
+  public metadataUpdatedAt: Date | null = null;
+  // Orders incomplete provider observations without claiming complete freshness.
+  @DbAwareColumn({ type: 'datetime', nullable: true })
+  public metadataPartialObservedAt: Date | null = null;
+  @Column({ type: 'boolean', nullable: true })
+  public matchesContentFilters: boolean | null = null;
+  @Column({ type: 'varchar', length: 64, nullable: true })
+  public contentFilterFingerprint: string | null = null;
+  @DbAwareColumn({ type: 'datetime', nullable: true })
+  public metadataRetryAt: Date | null = null;
+  @Column({ type: 'int', nullable: true })
+  public metadataAttempts: number | null = null;
+  @DbAwareColumn({ type: 'datetime', nullable: true })
+  public metadataUnavailableAt: Date | null = null;
+
   constructor(init?: Partial<FreshDiscovery>) {
     Object.assign(this, init);
   }
