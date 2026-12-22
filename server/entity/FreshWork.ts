@@ -12,6 +12,12 @@ export type FreshWorkOutcome =
 @Entity()
 @Unique('UQ_fresh_work_source_group', ['sourceKey', 'groupKey'])
 @Index('IDX_fresh_work_due', ['sourceKey', 'outcome', 'nextAttemptAt', 'id'])
+@Index('IDX_fresh_work_active_due', [
+  'sourceKey',
+  'outcome',
+  'firstObservedAt',
+  'id',
+])
 export default class FreshWork {
   @PrimaryGeneratedColumn() public id: number;
   @Column({ type: 'varchar', length: 64 }) public sourceKey: string;

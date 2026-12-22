@@ -11,6 +11,7 @@ import {
 import backgroundDatabaseWriteCoordinator from '@server/lib/backgroundDatabaseWriteCoordinator';
 import { normalizeFreshContentFilters } from '@server/lib/fresh/contentFilters';
 import { FreshEngine, freshSourceKey } from '@server/lib/fresh/engine';
+import { freshContentFilterFingerprint } from '@server/lib/fresh/queryFacts';
 import type { FreshStatus } from '@server/lib/fresh/types';
 import type { FreshSettings } from '@server/lib/settings';
 import logger from '@server/logger';
@@ -47,16 +48,32 @@ export const publicFreshSettings = ({
 export class FreshService {
   private settings?: FreshSettings;
   private inFlight?: Promise<void>;
+  private configurationRevision = 0;
   constructor(
-    private readonly engine: Pick<
-      FreshEngine,
-      'run' | 'cancel'
-    > = new FreshEngine(),
+    private readonly engine: Pick<FreshEngine, 'run' | 'cancel'> &
+      Partial<Pick<FreshEngine, 'invalidateSettings'>> = new FreshEngine(),
     private readonly database: DataSource = dataSource,
     private readonly policy: SynchronizationPolicy = synchronizationPolicy
   ) {}
   configure(settings: FreshSettings): void {
-    this.settings = normalizeFreshSettings(settings);
+    const next = normalizeFreshSettings(settings);
+    const previous = this.settings;
+    if (
+      previous &&
+      (previous.enabled !== next.enabled ||
+        freshSourceKey(previous) !== freshSourceKey(next) ||
+        previous.apiToken !== next.apiToken ||
+        previous.freshVisibilityDays !== next.freshVisibilityDays ||
+        freshContentFilterFingerprint(previous) !==
+          freshContentFilterFingerprint(next))
+    ) {
+      this.configurationRevision++;
+      if (this.inFlight) {
+        if (this.engine.invalidateSettings) this.engine.invalidateSettings();
+        else this.engine.cancel();
+      }
+    }
+    this.settings = next;
   }
   sync(requireComplete = false): Promise<void> {
     const commissioning =
@@ -71,9 +88,12 @@ export class FreshService {
     if (!this.settings?.enabled) return Promise.resolve();
     if (this.inFlight) return this.inFlight;
     const settings = { ...this.settings };
+    const revision = this.configurationRevision;
     this.inFlight = backgroundDatabaseWriteCoordinator
       .runExclusive(async () => {
+        if (revision !== this.configurationRevision) return;
         const result = await this.engine.run(settings);
+        const now = new Date();
         const pending = requireComplete
           ? await this.database
               .getRepository(FreshWork)
@@ -84,6 +104,15 @@ export class FreshService {
               .andWhere('work.outcome IN (:...outcomes)', {
                 outcomes: ['pending', 'retry'],
               })
+              .andWhere(
+                'work.firstObservedAt >= :cutoff AND work.firstObservedAt <= :now',
+                {
+                  cutoff: new Date(
+                    now.getTime() - settings.freshVisibilityDays * 86400000
+                  ),
+                  now,
+                }
+              )
               .getCount()
           : 0;
         if (
@@ -165,10 +194,33 @@ export class FreshService {
         .andWhere('work.outcome IN (:...outcomes)', {
           outcomes: ['pending', 'retry'],
         })
+        .andWhere(
+          'work.firstObservedAt >= :cutoff AND work.firstObservedAt <= :now',
+          {
+            cutoff: new Date(
+              now.getTime() - settings.freshVisibilityDays * 86400000
+            ),
+            now,
+          }
+        )
         .getCount(),
       this.database
         .getRepository(FreshWork)
-        .countBy({ sourceKey, outcome: 'retry' }),
+        .createQueryBuilder('work')
+        .where('work.sourceKey = :sourceKey AND work.outcome = :outcome', {
+          sourceKey,
+          outcome: 'retry',
+        })
+        .andWhere(
+          'work.firstObservedAt >= :cutoff AND work.firstObservedAt <= :now',
+          {
+            cutoff: new Date(
+              now.getTime() - settings.freshVisibilityDays * 86400000
+            ),
+            now,
+          }
+        )
+        .getCount(),
     ]);
     const itemCount = Number(count?.count ?? 0);
     const failed = !!state?.lastError || retries > 0;

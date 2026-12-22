@@ -416,7 +416,8 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
     mediaType: 'movie' | 'tv',
     tmdbId: number,
     signal?: AbortSignal,
-    language: string = this.locale
+    language: string = this.locale,
+    onObservation?: (observedAt: number | undefined) => void
   ): Promise<TmdbMediaSummary> => {
     if (
       !Number.isSafeInteger(tmdbId) ||
@@ -441,7 +442,7 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
       `/${mediaType}/${tmdbId}`,
       { params: { language } },
       43200,
-      { transform: validate, signal }
+      { transform: validate, signal, onObservation }
     ).then(validate);
     return request;
   };
@@ -491,9 +492,11 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
   public getMovie = async ({
     movieId,
     language = this.locale,
+    onObservation,
   }: {
     movieId: number;
     language?: string;
+    onObservation?: (observedAt: number | undefined) => void;
   }): Promise<TmdbMovieDetails> => {
     try {
       const data = await this.get<TmdbMovieDetails>(
@@ -506,7 +509,8 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
             include_video_language: language,
           },
         },
-        43200
+        43200,
+        { onObservation }
       );
 
       if (
@@ -607,6 +611,7 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
     includeVideoLanguage,
     ttl,
     cache,
+    onObservation,
   }: {
     tvId: number;
     language?: string;
@@ -614,6 +619,7 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
     includeVideoLanguage?: string;
     ttl: number;
     cache?: CacheStore;
+    onObservation?: (observedAt: number | undefined) => void;
   }): Promise<T> =>
     this.get<T>(
       `/tv/${tvId}`,
@@ -627,15 +633,17 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
         },
       },
       ttl,
-      { cache, transform: stripUnreadTvCredits }
+      { cache, transform: stripUnreadTvCredits, onObservation }
     );
 
   public getTvShow = async ({
     tvId,
     language = this.locale,
+    onObservation,
   }: {
     tvId: number;
     language?: string;
+    onObservation?: (observedAt: number | undefined) => void;
   }): Promise<TmdbTvDetails> => {
     try {
       const data = await this.getTvShowDetails<TmdbTvDetails>({
@@ -644,6 +652,7 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
         appendToResponse: TV_DETAILS_APPEND_TO_RESPONSE,
         includeVideoLanguage: language,
         ttl: TV_DETAILS_TTL,
+        onObservation,
       });
 
       if (

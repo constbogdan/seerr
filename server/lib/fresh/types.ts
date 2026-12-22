@@ -1,5 +1,10 @@
 export type FreshSort = 'freshest' | 'oldest' | 'vote_average' | 'vote_count';
 
+export const isFreshMetricSort = (
+  sort: unknown
+): sort is 'vote_average' | 'vote_count' =>
+  sort === 'vote_average' || sort === 'vote_count';
+
 export interface FreshRunResult {
   ingested: number;
   examined: number;

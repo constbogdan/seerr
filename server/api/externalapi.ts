@@ -31,6 +31,7 @@ type SharedRequest = {
   consumers: number;
   started: boolean;
   cancelQueued: AbortController;
+  observedAt?: number;
 };
 
 const sharedRequests = new WeakMap<Promise<unknown>, SharedRequest>();
@@ -83,6 +84,7 @@ class ExternalAPI {
       cache?: CacheStore;
       transform?: (data: T) => T;
       signal?: AbortSignal;
+      onObservation?: (observedAt: number | undefined) => void;
     }
   ): Promise<T> {
     if (options?.signal?.aborted) throw new Error('Catalog request cancelled');
@@ -93,11 +95,22 @@ class ExternalAPI {
     });
     const cachedItem = cache?.get<T>(cacheKey);
     if (cachedItem) {
+      try {
+        options?.onObservation?.(cache?.getObservedAt?.(cacheKey));
+      } catch {
+        // Observation bookkeeping must not break existing provider calls.
+      }
       return cachedItem;
     }
 
     const existing = this.inFlight?.get(cacheKey) as Promise<T> | undefined;
-    if (existing) return this.consume(existing, cacheKey, options?.signal);
+    if (existing)
+      return this.consume(
+        existing,
+        cacheKey,
+        options?.signal,
+        options?.onObservation
+      );
 
     const shared: SharedRequest = {
       consumers: 0,
@@ -107,12 +120,13 @@ class ExternalAPI {
     const request = async () => {
       shared.started = true;
       const response = await this.axios.get<T>(endpoint, config);
+      shared.observedAt = Date.now();
       const data = options?.transform
         ? options.transform(response.data)
         : response.data;
 
       if (cache && ttl !== 0) {
-        cache.set(cacheKey, data, ttl ?? DEFAULT_TTL);
+        cache.set(cacheKey, data, ttl ?? DEFAULT_TTL, shared.observedAt);
       }
 
       return data;
@@ -128,13 +142,19 @@ class ExternalAPI {
       }
     };
     void pending.then(cleanup, cleanup);
-    return this.consume(pending, cacheKey, options?.signal);
+    return this.consume(
+      pending,
+      cacheKey,
+      options?.signal,
+      options?.onObservation
+    );
   }
 
   private consume<T>(
     pending: Promise<T>,
     cacheKey: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onObservation?: (observedAt: number | undefined) => void
   ): Promise<T> {
     const shared = sharedRequests.get(pending);
     if (shared) shared.consumers++;
@@ -149,8 +169,14 @@ class ExternalAPI {
             this.inFlight.delete(cacheKey);
           shared.cancelQueued.abort();
         }
-        if (success) resolve(value as T);
-        else reject(value);
+        if (success) {
+          try {
+            onObservation?.(shared?.observedAt);
+          } catch {
+            // Observation bookkeeping must not break existing provider calls.
+          }
+          resolve(value as T);
+        } else reject(value);
       };
       const cancel = () =>
         finish(false, new Error('Catalog request cancelled'));

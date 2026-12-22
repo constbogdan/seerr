@@ -1,10 +1,7 @@
 import FreshDiscovery from '@server/entity/FreshDiscovery';
 import { getFreshMembership } from '@server/lib/fresh/membership';
 import { freshSourceKey } from '@server/lib/fresh/normalize';
-import {
-  freshPresentationKey,
-  type FreshProviderPresentation,
-} from '@server/lib/fresh/presentation';
+import { freshContentFilterFingerprint } from '@server/lib/fresh/queryFacts';
 import {
   createFixtureDatabase,
   fixtureSettings,
@@ -85,7 +82,29 @@ describe('targeted Fresh membership', () => {
 
   it('reuses content-filter predicate and treats transient metadata gaps as unknown', async () => {
     for (const id of [1, 2, 3, 4]) await add('movie', id);
-    let requested: number[] = [];
+    const settings = { ...fixtureSettings, minimumTmdbScore: 7 };
+    const fingerprint = freshContentFilterFingerprint(settings);
+    const repository = database.getRepository(FreshDiscovery);
+    await repository.update(
+      { tmdbId: 1 },
+      { matchesContentFilters: true, contentFilterFingerprint: fingerprint }
+    );
+    await repository.update(
+      { tmdbId: 2 },
+      { matchesContentFilters: false, contentFilterFingerprint: fingerprint }
+    );
+    await repository.update(
+      { tmdbId: 3 },
+      { matchesContentFilters: null, contentFilterFingerprint: fingerprint }
+    );
+    await repository.update(
+      { tmdbId: 4 },
+      {
+        matchesContentFilters: null,
+        contentFilterFingerprint: fingerprint,
+        metadataUnavailableAt: now,
+      }
+    );
     let queries = 0;
     let providerBatches = 0;
     database.logger.logQuery = () => {
@@ -96,35 +115,22 @@ describe('targeted Fresh membership', () => {
       'en',
       {
         database,
-        settings: { ...fixtureSettings, minimumTmdbScore: 7 },
+        settings,
         now,
-        present: async (items) => {
+        present: async () => {
           providerBatches++;
-          requested = items.map((item) => item.tmdbId);
           return {
-            presentations: new Map(
-              [
-                [movie(1), 8],
-                [movie(2), 4],
-              ].map(([item, score]) => [
-                freshPresentationKey(item as ReturnType<typeof movie>),
-                {
-                  id: (item as ReturnType<typeof movie>).tmdbId,
-                  vote_average: score,
-                } as FreshProviderPresentation,
-              ])
-            ),
-            permanentlyUnavailable: new Set(['movie:4']),
+            presentations: new Map(),
+            permanentlyUnavailable: new Set(),
           };
         },
       }
     );
-    assert.deepEqual(requested, [1, 2, 3, 4]);
     assert.equal(queries, 1);
-    assert.equal(providerBatches, 1);
+    assert.equal(providerBatches, 0);
     assert.deepEqual(
       [...result.values()],
-      ['member', 'absent', 'unknown', 'absent', 'absent']
+      ['member', 'absent', 'unknown', 'unknown', 'absent']
     );
   });
 

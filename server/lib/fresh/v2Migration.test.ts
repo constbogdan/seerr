@@ -3,6 +3,7 @@ import FreshSourceState from '@server/entity/FreshSourceState';
 import FreshWork from '@server/entity/FreshWork';
 import { AddFreshV21790000000048 } from '@server/migration/sqlite/1790000000048-AddFreshV2';
 import { AddFreshCategories1790000000051 } from '@server/migration/sqlite/1790000000051-AddFreshCategories';
+import { AddFreshQueryFacts1794666034617 } from '@server/migration/sqlite/1794666034617-AddFreshQueryFacts';
 import { addFreshV2 } from '@server/utils/freshV2Migration';
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
@@ -26,6 +27,7 @@ describe('Fresh V2 additive persistence', () => {
       );
       await new AddFreshV21790000000048().up(runner);
       await new AddFreshCategories1790000000051().up(runner);
+      await new AddFreshQueryFacts1794666034617().up(runner);
       for (const entity of [FreshSourceState, FreshWork, FreshDiscovery])
         assert.equal(await database.getRepository(entity).count(), 0);
       assert.deepEqual(await runner.query('SELECT * FROM fresh_media'), [
@@ -54,6 +56,7 @@ describe('Fresh V2 additive persistence', () => {
           new FreshDiscovery({ ...base, mediaType: 'tv', eventKey: 'series' })
         );
       assert.equal(await database.getRepository(FreshDiscovery).count(), 2);
+      await new AddFreshQueryFacts1794666034617().down(runner);
       await new AddFreshV21790000000048().down(runner);
       assert.deepEqual(await runner.query('SELECT * FROM fresh_media'), [
         { id: 1, title: 'Preserved legacy identity' },

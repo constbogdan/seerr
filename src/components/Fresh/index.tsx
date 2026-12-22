@@ -6,8 +6,8 @@ import PageTitle from '@app/components/Common/PageTitle';
 import WatchlistItemCount from '@app/components/Discover/DiscoverWatchlist/WatchlistItemCount';
 import {
   FRESH_API_PATH,
+  type FreshBrowsingStatus,
   type FreshMediaResult,
-  type FreshStatus,
 } from '@app/components/Fresh/api';
 import useDiscover from '@app/hooks/useDiscover';
 import { useBatchUpdateQueryParams } from '@app/hooks/useUpdateQueryParams';
@@ -74,7 +74,7 @@ const Fresh = () => {
     : undefined;
   const discover = useDiscover<
     FreshMediaResult,
-    { status: FreshStatus },
+    { status: FreshBrowsingStatus },
     { mediaType: string; sort: FreshSort; category?: string }
   >(
     FRESH_API_PATH,

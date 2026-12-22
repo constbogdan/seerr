@@ -1,16 +1,14 @@
 import dataSource from '@server/datasource';
-import {
-  hasFreshContentFilters,
-  matchesFreshContentFilters,
-} from '@server/lib/fresh/contentFilters';
+import { hasFreshContentFilters } from '@server/lib/fresh/contentFilters';
 import {
   buildFreshPopulationQuery,
   type FreshIdentity,
 } from '@server/lib/fresh/population';
 import {
   freshPresentationKey,
-  resolveFreshPresentationOutcomes,
+  type resolveFreshPresentationOutcomes,
 } from '@server/lib/fresh/presentation';
+import { freshContentFilterFingerprint } from '@server/lib/fresh/queryFacts';
 import { getSettings, type FreshSettings } from '@server/lib/settings';
 import type { DataSource } from 'typeorm';
 
@@ -19,7 +17,7 @@ export type FreshMembershipState = 'member' | 'absent' | 'unknown';
 /** Evaluate only requested identities using the default feed's population and filter rules. */
 export const getFreshMembership = async (
   items: FreshIdentity[],
-  locale: string,
+  _locale: string,
   options: {
     database?: DataSource;
     settings?: FreshSettings;
@@ -37,15 +35,18 @@ export const getFreshMembership = async (
     options.database ?? dataSource,
     settings,
     options.now ?? new Date(),
-    { identities: items }
+    { identities: items, withFacts: true }
   ).getRawMany<{
     mediaType: 'movie' | 'tv';
     tmdbId: number | string;
     discoveredAt: Date | string;
     title: string;
+    matchesContentFilters: boolean | number | null;
+    contentFilterFingerprint: string | null;
+    metadataUnavailableAt: string | Date | null;
   }>();
   const candidates = rows.map((row) => ({
-    mediaType: row.mediaType,
+    ...row,
     tmdbId: Number(row.tmdbId),
   }));
   if (!hasFreshContentFilters(settings)) {
@@ -53,22 +54,16 @@ export const getFreshMembership = async (
       result.set(freshPresentationKey(item), 'member');
     return result;
   }
-  const metadata = await (options.present ?? resolveFreshPresentationOutcomes)(
-    candidates,
-    locale
-  );
+  const fingerprint = freshContentFilterFingerprint(settings);
   for (const item of candidates) {
     const key = freshPresentationKey(item);
-    const detail = metadata.presentations.get(key);
-    if (metadata.permanentlyUnavailable.has(key)) {
-      result.set(key, 'absent');
-    } else if (!detail || detail.id !== item.tmdbId) {
+    if (
+      item.contentFilterFingerprint !== fingerprint ||
+      item.matchesContentFilters == null
+    ) {
       result.set(key, 'unknown');
     } else {
-      result.set(
-        key,
-        matchesFreshContentFilters(detail, settings) ? 'member' : 'absent'
-      );
+      result.set(key, item.matchesContentFilters ? 'member' : 'absent');
     }
   }
   return result;

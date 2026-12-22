@@ -9,6 +9,10 @@ import {
   type FreshProviderPresentation,
   type resolveFreshPagePresentation,
 } from '@server/lib/fresh/presentation';
+import {
+  evaluateFreshContentFilters,
+  freshContentFilterFingerprint,
+} from '@server/lib/fresh/queryFacts';
 import freshService from '@server/lib/fresh/service';
 import type { FreshStatus } from '@server/lib/fresh/types';
 import { Permission } from '@server/lib/permissions';
@@ -39,7 +43,7 @@ import type { DataSource } from 'typeorm';
 // SQLite may label a flattened correlated lookup as "anchor EXISTS". Require
 // an indexed SEARCH on all four identity keys, regardless of that display label.
 const categoryAnchorIndex = (detail: string) =>
-  /^SEARCH anchor(?: EXISTS)? USING (?:COVERING )?INDEX (\S+) \(sourceKey=\? AND mediaType=\? AND tmdbId=\? AND eventKey=\?\)$/.exec(
+  /^SEARCH anchor(?: EXISTS)? USING (?:COVERING )?INDEX (\S+) \(sourceKey=\? AND mediaType=\? AND tmdbId=\? AND eventKey=\?\)(?: LEFT-JOIN)?$/.exec(
     detail
   )?.[1];
 
@@ -55,6 +59,12 @@ describe('Fresh category query-plan recognition', () => {
         categoryAnchorIndex(`${operation} fixture_identity ${keys}`),
         'fixture_identity'
       );
+    assert.equal(
+      categoryAnchorIndex(
+        `SEARCH anchor USING INDEX fixture_identity ${keys} LEFT-JOIN`
+      ),
+      'fixture_identity'
+    );
     for (const detail of [
       `SCAN anchor USING INDEX fixture_identity ${keys}`,
       'SCAN anchor',
@@ -184,6 +194,53 @@ describe('Fresh V2 API contract', () => {
         visibleUntil: new Date(referenceNow + (7 - ageDays) * 86400000),
       })
     );
+  // Model completed background query-fact persistence independently of page
+  // reads. The supplied resolver is a controlled fixture, never a live provider.
+  const seedQueryFacts = async (
+    resolver = async (
+      rows: { mediaType: 'movie' | 'tv'; tmdbId: number }[]
+    ) => ({
+      presentations: await presentation(rows, 'en'),
+      permanentlyUnavailable,
+    })
+  ) => {
+    const repository = database.getRepository(FreshDiscovery);
+    const anchors = (await repository.find()).filter(
+      (row) => row.eventKey === (row.mediaType === 'movie' ? 'movie' : 'series')
+    );
+    const fingerprint = freshContentFilterFingerprint(configured);
+    for (let offset = 0; offset < anchors.length; offset += 20) {
+      const batch = anchors.slice(offset, offset + 20);
+      const outcome = await resolver(batch);
+      for (const row of batch) {
+        const key = freshPresentationKey(row);
+        const detail = outcome.presentations.get(key);
+        const facts = {
+          genreIds: detail?.genres?.map((genre) => genre.id) ?? null,
+          originalLanguage: detail?.original_language ?? null,
+          voteAverage:
+            typeof detail?.vote_average === 'number' &&
+            Number.isFinite(detail.vote_average) &&
+            detail.vote_average >= 0 &&
+            detail.vote_average <= 10
+              ? detail.vote_average
+              : null,
+          voteCount:
+            Number.isSafeInteger(detail?.vote_count) && detail!.vote_count >= 0
+              ? detail!.vote_count
+              : null,
+        };
+        await repository.update(row.id, {
+          ...facts,
+          contentFilterFingerprint: fingerprint,
+          matchesContentFilters: evaluateFreshContentFilters(facts, configured),
+          metadataUnavailableAt: outcome.permanentlyUnavailable.has(key)
+            ? new Date(referenceNow)
+            : null,
+        });
+      }
+    }
+  };
   beforeEach(async () => {
     database = await createFixtureDatabase();
     // The isolated Fresh fixture omits unrelated entity graphs. Match the
@@ -277,7 +334,7 @@ describe('Fresh V2 API contract', () => {
     assert.equal(first.body.results[0].mediaType, 'tv');
     const selection = sql.find(
       (entry) =>
-        entry.query.includes('EXISTS (SELECT 1 FROM fresh_discovery anchor') &&
+        entry.query.includes('LEFT JOIN "fresh_discovery" "anchor"') &&
         entry.query.includes('LIMIT 20')
     );
     assert.ok(selection, 'category query must retain native SQL LIMIT');
@@ -334,8 +391,10 @@ describe('Fresh V2 API contract', () => {
       assert.equal(response.body.totalResults, 45);
     }
     configured.minimumTmdbScore = 8;
+    await seedQueryFacts();
     assert.equal((await get('category=animation')).body.totalResults, 22);
     configured.excludeGenreIds = [16];
+    await seedQueryFacts();
     assert.equal((await get('category=animation')).body.totalResults, 0);
     assert.equal(
       (
@@ -477,7 +536,7 @@ describe('Fresh V2 API contract', () => {
       'INSERT INTO blocklist VALUES (1, ?), (2, ?), (3, ?)',
       ['movie', 'movie', 'movie']
     );
-    const history = await database.getRepository(FreshDiscovery).find();
+    let history = await database.getRepository(FreshDiscovery).find();
     const inspected = new Set<string>();
     presentation = async (rows) =>
       new Map(
@@ -498,6 +557,9 @@ describe('Fresh V2 API contract', () => {
     const server = app();
     for (const minimumTmdbScore of [0, 7]) {
       configured = { ...configured, minimumTmdbScore, minimumTmdbVotes: 100 };
+      await seedQueryFacts();
+      inspected.clear();
+      history = await database.getRepository(FreshDiscovery).find();
       for (const role of ['admin', 'user']) {
         const get = (page: number) =>
           request(server)
@@ -591,7 +653,7 @@ describe('Fresh V2 API contract', () => {
     await add(1, 'tv', 3);
     await add(1, 'tv', 4, 'season:2');
     await add(99, 'movie', 80);
-    const before = await database
+    let before = await database
       .getRepository(FreshDiscovery)
       .find({ order: { id: 'ASC' } });
     let metadataCalls = 0;
@@ -623,6 +685,11 @@ describe('Fresh V2 API contract', () => {
       minimumTmdbScore: 7,
       minimumTmdbVotes: 100,
     };
+    await seedQueryFacts();
+    metadataCalls = 0;
+    before = await database
+      .getRepository(FreshDiscovery)
+      .find({ order: { id: 'ASC' } });
     const server = app();
     const get = (query = '') =>
       request(server)
@@ -637,7 +704,7 @@ describe('Fresh V2 API contract', () => {
     const second = await get('?page=2');
     assert.equal(second.body.results.length, 19);
     assert.equal(second.body.results.at(-1).mediaType, 'tv');
-    assert.equal(metadataCalls, 3, 'pagination reuses the complete snapshot');
+    assert.equal(metadataCalls, 2, 'only selected pages require presentation');
     assert.equal(
       new Set(
         [...first.body.results, ...second.body.results].map(
@@ -652,6 +719,10 @@ describe('Fresh V2 API contract', () => {
     assert.equal(tv.body.totalResults, 1);
     assert.equal(tv.body.results[0].id, 1);
     configured = { ...fixtureSettings, minimumTmdbScore: 7 };
+    await seedQueryFacts();
+    before = await database
+      .getRepository(FreshDiscovery)
+      .find({ order: { id: 'ASC' } });
     const relaxed = await get();
     assert.equal(relaxed.body.totalResults, 46);
     assert.equal(
@@ -676,14 +747,23 @@ describe('Fresh V2 API contract', () => {
       []
     );
   });
-  it('returns unavailable instead of partial filtered totals when metadata is incomplete', async () => {
+  it('reports an entirely uninitialized feed while running and withholds unknowns after the job', async () => {
     await add(1);
     configured.minimumTmdbScore = 7;
+    status.refreshing = true;
     const response = await request(app())
       .get('/api/v1/fresh')
       .set('x-test-role', 'user');
     assert.equal(response.status, 503);
     assert.equal(response.body.totalResults, undefined);
+    assert.equal(response.headers['x-fresh-incomplete'], undefined);
+    status.refreshing = false;
+    const incomplete = await request(app())
+      .get('/api/v1/fresh')
+      .set('x-test-role', 'user');
+    assert.equal(incomplete.status, 200);
+    assert.equal(incomplete.body.totalResults, 0);
+    assert.equal(incomplete.headers['x-fresh-incomplete'], undefined);
   });
   it('excludes confirmed off-page absence without losing stable totals, pages or typed identities', async () => {
     const suspect = 1828781;
@@ -707,6 +787,7 @@ describe('Fresh V2 API contract', () => {
             } as FreshProviderPresentation,
           ])
       );
+    await seedQueryFacts();
     const server = app();
     const get = (query = '') =>
       request(server)
@@ -737,6 +818,7 @@ describe('Fresh V2 API contract', () => {
     assert.equal(series.body.totalResults, 1);
     assert.equal(series.body.results[0].id, suspect);
     configured.minimumTmdbScore = 9;
+    await seedQueryFacts();
     const empty = await get('?mediaType=movie');
     assert.equal(empty.status, 200);
     assert.equal(empty.body.totalResults, 0);
@@ -783,6 +865,14 @@ describe('Fresh V2 API contract', () => {
       },
     };
     const negatives = new FreshPermanentAbsenceCache();
+    await seedQueryFacts((rows) =>
+      resolveFreshPresentationOutcomes(rows, 'en', provider, negatives)
+    );
+    assert.equal(
+      lookups,
+      25,
+      'the isolated backfill resolved all fixture identities'
+    );
     const server = app((rows, locale) =>
       resolveFreshPresentationOutcomes(rows, locale, provider, negatives)
     );
@@ -794,11 +884,11 @@ describe('Fresh V2 API contract', () => {
     assert.equal(first.status, 200, JSON.stringify(first.body));
     assert.equal(first.body.totalResults, 24);
     assert.equal(first.body.totalPages, 2);
-    assert.equal(lookups, 25);
+    assert.equal(lookups, 45, 'only the first selected page was enriched');
     const second = await get('?mediaType=movie&page=2');
     assert.equal(second.status, 200);
     assert.equal(second.body.results.length, 4);
-    assert.equal(lookups, 25, 'the accepted snapshot is reused across pages');
+    assert.equal(lookups, 49, 'the second selected page was enriched');
   });
   it('sorts complete metadata by rating/votes, known values first, with First Seen and typed identity ties', async () => {
     const metrics = new Map<string, Partial<FreshProviderPresentation>>([
@@ -817,7 +907,7 @@ describe('Fresh V2 API contract', () => {
     for (let id = 2; id <= 9; id++)
       await add(id, 'movie', id === 4 || id === 5 ? 2 : 1);
     await add(2, 'tv', 1);
-    const before = await database
+    let before = await database
       .getRepository(FreshDiscovery)
       .find({ order: { id: 'ASC' } });
     let calls = 0;
@@ -835,6 +925,11 @@ describe('Fresh V2 API contract', () => {
         ])
       );
     };
+    await seedQueryFacts();
+    calls = 0;
+    before = await database
+      .getRepository(FreshDiscovery)
+      .find({ order: { id: 'ASC' } });
     const server = app();
     const get = async (sort: string) => {
       const response = await request(server)
@@ -869,13 +964,27 @@ describe('Fresh V2 API contract', () => {
       'movie:8',
       'movie:9',
     ]);
-    assert.equal(calls, 1, 'both sort modes reuse the same complete snapshot');
+    assert.equal(calls, 2, 'each selected page is enriched independently');
     configured = {
       ...configured,
       excludeGenreIds: [16],
       excludeOriginalLanguages: ['hi'],
       minimumTmdbScore: 7,
     };
+    await seedQueryFacts();
+    const incomplete = await request(server)
+      .get('/api/v1/fresh?sort=vote_average')
+      .set('x-test-role', 'user');
+    assert.equal(incomplete.status, 200);
+    assert.equal(incomplete.headers['x-fresh-incomplete'], undefined);
+    assert.equal(incomplete.body.totalResults, 4);
+    for (const id of [7, 8, 9])
+      metrics.set(`movie:${id}`, { vote_average: 1, vote_count: 1 });
+    await seedQueryFacts();
+    calls = 0;
+    before = await database
+      .getRepository(FreshDiscovery)
+      .find({ order: { id: 'ASC' } });
     for (const sort of ['vote_average', 'vote_count']) {
       const filtered = await get(sort);
       assert.equal(filtered.totalResults, 4);
@@ -889,7 +998,7 @@ describe('Fresh V2 API contract', () => {
     assert.equal(
       calls,
       2,
-      'changed filters invalidate the snapshot, not each sort'
+      'each filtered selected page is enriched independently'
     );
     assert.deepEqual(
       await database
@@ -899,11 +1008,13 @@ describe('Fresh V2 API contract', () => {
     );
     await add(10, 'movie', 1);
     metrics.set('movie:10', { vote_average: 10, vote_count: 9999 });
+    await seedQueryFacts();
+    calls = 0;
     assert.equal((await get('vote_count')).results[0].id, 10);
     assert.equal(
       calls,
-      3,
-      'discovery generation invalidates metadata ordering'
+      1,
+      'new eligible discovery appears in the selected page'
     );
   });
   it('filters and metric-sorts before pagination with accurate totals, unique pages and Movie/Series selection', async () => {
@@ -936,6 +1047,8 @@ describe('Fresh V2 API contract', () => {
         ])
       );
     };
+    await seedQueryFacts();
+    calls = 0;
     const before = await database
       .getRepository(FreshDiscovery)
       .find({ order: { id: 'ASC' } });
@@ -978,13 +1091,13 @@ describe('Fresh V2 API contract', () => {
         expected
       );
     }
-    assert.equal(calls, 3, 'no selected-page or sort-specific metadata sweep');
+    assert.equal(calls, 6, 'each selected page is enriched independently');
     const defaults = await get('');
     assert.deepEqual(
       defaults.results.map((row: { id: number }) => row.id),
       Array.from({ length: 20 }, (_, i) => i + 6)
     );
-    assert.equal(calls, 3, 'First Seen filtering shares the same snapshot');
+    assert.equal(calls, 7, 'First Seen enriches only its selected page');
     const movie = await get('sort=vote_count&mediaType=movie');
     assert.equal(movie.totalResults, 40);
     assert.equal(movie.results[0].id, 45);
@@ -1003,7 +1116,7 @@ describe('Fresh V2 API contract', () => {
       []
     );
   });
-  it('does not apply metadata sorting to the default feed and fails closed for unavailable metric snapshots', async () => {
+  it('keeps eligible rows visible when optional presentation is unavailable', async () => {
     await add(1);
     await add(2, 'tv', 2);
     let calls = 0;
@@ -1021,14 +1134,14 @@ describe('Fresh V2 API contract', () => {
     assert.equal(defaults.status, 200);
     assert.deepEqual(defaults.body, explicit.body);
     for (const sort of ['vote_average', 'vote_count']) {
-      assert.equal((await get(sort)).status, 503);
+      assert.equal((await get(sort)).status, 200);
       presentation = async () => {
         calls++;
         throw new Error('fixture provider unavailable');
       };
       const failed = await get(sort);
-      assert.equal(failed.status, 503);
-      assert.equal(failed.body.totalResults, undefined);
+      assert.equal(failed.status, 200);
+      assert.equal(failed.body.totalResults, 2);
       presentation = async () => {
         calls++;
         return new Map();
@@ -1042,7 +1155,7 @@ describe('Fresh V2 API contract', () => {
       'OpenAPI validates the exact new sort contract'
     );
   });
-  it('preserves the complete-evaluation population limit for metric sorts without content filters', async () => {
+  it('supports metric sorts above the former snapshot limit without a metadata sweep', async () => {
     let calls = 0;
     presentation = async () => {
       calls++;
@@ -1066,12 +1179,14 @@ describe('Fresh V2 API contract', () => {
       const response = await request(server)
         .get('/api/v1/fresh?sort=' + sort)
         .set('x-test-role', 'user');
-      assert.equal(response.status, 503);
+      assert.equal(response.status, 200);
+      assert.equal(response.body.totalResults, 5001);
+      assert.equal(response.body.results.length, 20);
     }
     assert.equal(
       calls,
-      0,
-      'oversized populations must fail before provider calls'
+      2,
+      'each selected page is enriched rather than the whole population'
     );
   });
   it('validates content settings through the HTTP contract without configuring synchronization', async () => {

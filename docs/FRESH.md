@@ -31,7 +31,7 @@ backfill job. Existing contained/commissioning execution guards and single-fligh
 database-write coordination remain authoritative.
 
 The initial scan walks **all available** autobrr history. Each execution captures
-at most ten pages and resolves at most 100 grouped work items, with a two-minute
+at most ten pages and resolves at most 100 active grouped work items, with a two-minute
 execution budget checked between provider operations. These are per-execution
 limits, not total-history cutoffs. Source requests and matching continue on later
 executions until finished.
@@ -104,7 +104,10 @@ release-age, physical/digital, grace, airing-age, genre, language, score or vote
 admission policy. Existing Seerr permissions, blocklist presentation and request
 safeguards are unchanged.
 
-All identified approved groups are recorded, including historical ones.
+Captured source evidence is retained, including historical groups. Pending
+identity work outside the configured visibility window is retained but not
+routinely resolved; it becomes eligible for resolution if its original
+discovery time enters an expanded window.
 Discovery uses the original autobrr timestamp, never rebuild/retry time. While a
 descending backfill finds earlier evidence, an existing discovery clock may move
 earlier, never later. Quality upgrades, release groups and repacks do not refresh it.
@@ -123,12 +126,19 @@ at read time. Stored deadlines preserve the duration in force when evidence was
 recorded. Changing visibility intentionally changes the viewing window, without
 resetting any discovery date. Expired discoveries remain durable for deduplication.
 
-With content filters disabled and First Seen sorting, only selected-page artwork/overview metadata is
-hydrated through Seerr's normal TMDB cache, with concurrency four. Saved fallback
-titles survive metadata outages. Enabled genre/language exclusions and inclusive
-minimum score/vote thresholds apply only to presentation, before totals and
-pagination. Zero disables a numeric threshold. Missing/invalid metadata cannot
-qualify for an enabled criterion. No discovery, work, checkpoint or clock changes.
+Fresh stores nullable query facts on movie and series anchors: genre IDs,
+original language, rating, vote count, and their provider observation time.
+`matchesContentFilters` means only the result of the configured administrative
+genre/language exclusions and inclusive score/vote thresholds; it does not
+include visibility, source, Blocklist or user context. Null is unknown. A valid
+zero or empty genre list is not unknown. A normalized, versioned filter
+fingerprint on each anchor prevents outdated evaluations from being served as
+current. Settings changes recalculate from stored facts in bounded local batches.
+An in-flight run is cancelled when source, credentials, visibility or effective
+content filters change; a superseded source page is not committed. Equivalent
+reordering of filter selections does not cause cancellation.
+The legacy stored visibility deadline remains for compatibility; the current
+configured window applied to discovery events is authoritative.
 
 Global Blocklist membership is excluded by typed Movie/Series identity before
 counting, metadata filter/sort evaluation and pagination, for every user regardless
@@ -136,16 +146,43 @@ of optional Blocklist display preferences. This does not delete discoveries or
 change Blocklist creation/removal behavior. Retained discoveries can become
 eligible again when the configured visibility window is increased.
 
-Filtered reads and TMDB rating/vote sorts evaluate the complete visibility-eligible typed population in
-batches of 20, reusing the same TMDB cache and concurrency limit. A maximum of
-5,000 identities and a two-minute budget checked between batches bound each
-evaluation. Concurrent identical evaluations coalesce; a different uncached
-evaluation waits for a later request rather than starting another provider sweep.
-Up to four complete in-memory snapshots are reused for 60 seconds and keyed by
-population, locale and filters. Incomplete metadata, capacity or budget exhaustion
-returns HTTP 503, never partial results or guessed totals. Relaxing filters takes
-effect on the next fetch without synchronization. No separate metadata table,
-refresh sweep or rebuild lifecycle is introduced.
+Feed filtering, totals, metric sorting and pagination use the shared SQL
+population and anchor facts; Fresh membership uses the same source, window,
+blocklist and fingerprint rules for the requested identities without provider
+traffic. Filtered feeds withhold unresolved titles and count only established
+eligible titles without exposing internal unknown counts. Their
+membership remains unknown, including exact provider 404s; a 404 is tracked
+separately, not treated as an administrative exclusion. If no eligible titles
+are established, initial metadata has not yet been attempted and a Fresh job
+is currently running, the feed returns HTTP 503 rather than a misleading empty
+initial result. Once that bounded job ends, an incomplete result can be served
+even when empty. Other retrieval failures also return 503. Totals and page rows
+are selected in one database statement; optional presentation enrichment runs
+after it and does not remove a row if artwork or the provider is unavailable.
+
+The existing guarded Fresh job recalculates at most 1,000 stale fingerprints
+and refreshes at most 20 active anchors per ordinary run. When unresolved
+active metadata is due, it can attempt up to 100 total refreshes within the
+existing two-minute job budget, using the existing provider coordinator one
+request at a time. It chooses active identities
+from in-window event evidence first, so an old series anchor is included when a
+recent season qualifies. New/young discoveries are refreshed approximately
+daily; older active titles approximately weekly. Failed observations back off
+and retain last-known-good facts and observation time. Exact 404s are recorded
+separately and also retried; expired titles receive no routine refresh. Partial
+observations can establish decisions from relevant valid facts while preserving
+prior good facts; their separate provider-observation timestamp prevents older
+cache replays replacing newer partial evidence. Incomplete observations do not
+advance the complete-metadata timestamp and remain eligible for bounded retry. An
+existing five-minute schedule and its execution-containment policy remain in
+charge. The job logs bounded active, missing, usable, pending, success and
+failure counts. Large or provider-limited backfills can take multiple runs.
+Changing only the years on the same autobrr filter does not evict prior evidence.
+The browsing status `itemCount` is the eligible catalog before optional browsing
+filters; `totalResults` is the requested subset. The browsing `pendingWork` is a
+reserved zero for compatibility with existing Mosaic clients, not a work count
+or completion indicator. Detailed source counts and pending work remain available
+only through administrator synchronization diagnostics and batch logs.
 
 ## UI and API
 
@@ -167,15 +204,15 @@ to both categories. Only `movie` and `series` title anchors own the nullable
 Classification is source-scoped by the existing typed anchor identity. A new
 successful verification can correct either flag independently of discovery
 timestamps. Repeated unchanged release groups do not cause new metadata reads.
-Known classifications are not continuously refreshed; later successful matching
-observations can correct them. Read-time presentation remains independent.
+Active classifications can be corrected by later successful metadata refreshes.
+Read-time presentation remains independent.
 
 SQL selects the matching anchor before grouping, totals and pagination, without
 applying the visibility cutoff to that anchor. Thus a recent regular Season can
 make an old Series visible in its category. Category-only First Seen reads keep
 SQL paging and hydrate only the selected page. Administrator content restrictions
-and metric sorts retain their existing bounded snapshot evaluation, now over the
-category-selected population. Blocklist exclusion remains authoritative.
+and metric sorts use persisted query facts for the category-selected population.
+Blocklist exclusion remains authoritative.
 
 SQLite and PostgreSQL migration `1790000000051` adds the two nullable columns.
 Historical records remain unknown; it performs no network calls or backfill.
@@ -230,9 +267,10 @@ filtering; this change contains no Mosaic implementation.
 The user interface retains the Fresh slider/page, All/Movies/Series controls,
 discovery-date directions and ordinary TitleCards. The dedicated page also offers
 `vote_average` (highest rating) and `vote_count` (most votes), descending before
-pagination. Invalid, missing or zero metrics sort last; ties use First Seen
-descending, media type and TMDB ID ascending. Both sorts reuse the same snapshot
-metadata without additional selected-page lookups. Freshest remains the default,
+pagination. Missing metrics sort last; a valid zero is distinct from missing.
+Ties use First Seen descending, media type and TMDB ID ascending. Ranking and
+display use the stored metrics while selected-page artwork is enriched separately.
+Freshest remains the default,
 including the Discover slider. Loading uses existing card
 skeletons. Last-good cards remain visible during transient refresh errors.
 The Fresh heading uses the Watchlist count presentation and the API's distinct
@@ -244,7 +282,7 @@ its intentional 20-card cap. Successful Fresh settings saves and Blocklist
 mutations invalidate only Fresh page/slider caches, including infinite aggregates.
 
 Administrator controls are limited to enablement, autobrr connection, filter,
-visibility, presentation-only content filters and basic synchronization health.
+visibility, administrative content filters and basic synchronization health.
 The Configuration section splits hostname, port and SSL while preserving saved
 base paths. Test Connection & Load Filters uses the current connection draft.
 Tokens remain write-only; absent content filters default to empty/zero, never a
@@ -253,6 +291,19 @@ Diagnostics queues, dismissal, manual matching, overrides and rebuild actions
 are removed, including their API operations.
 
 ## Rollout and rollback
+
+The additive `1794666034617` migration adds nullable query facts, fingerprint,
+retry and exact-absence state to existing Fresh discovery anchors on both
+SQLite and PostgreSQL. It also adds `IDX_fresh_work_active_due` for source,
+outcome and active discovery-time selection; a history-heavy SQLite query-plan
+fixture shows the cutoff becoming an indexed range. It does not call providers
+or delete evidence. Existing
+active anchors are filled incrementally after startup through the normal guarded
+Fresh job. Initially unknown titles are withheld until their eligibility is
+established, and an entirely uninitialized feed can be temporarily unavailable
+while a job is running. Back up the matching database and settings before deployment;
+application rollback requires the matching image and a verified compatible
+database/configuration restore, not an image-only downgrade.
 
 The initial V2 release adds SQLite migration `1790000000048` and PostgreSQL
 migration `1790000000049`. Both create empty V2 tables only. Historical migrations

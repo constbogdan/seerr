@@ -22,10 +22,16 @@ export interface FreshStatus {
   error?: string;
 }
 
+/** Public feed projection. pendingWork is reserved for older clients only. */
+export type FreshBrowsingStatus = Pick<
+  FreshStatus,
+  'status' | 'refreshing' | 'backfillComplete' | 'itemCount'
+> & { pendingWork: 0 };
+
 export interface FreshResponse {
   page: number;
   totalPages: number;
   totalResults: number;
   results: FreshMediaResult[];
-  status: FreshStatus;
+  status: FreshBrowsingStatus;
 }
