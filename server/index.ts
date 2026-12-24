@@ -10,6 +10,7 @@ import {
   logSynchronizationMode,
   synchronizationPolicy,
 } from '@server/job/synchronizationPolicy';
+import { restoreFreshFilterTransition } from '@server/lib/fresh/filterTransition';
 import freshService from '@server/lib/fresh/service';
 import libraryCollectionsLifecycle from '@server/lib/libraryCollectionsLifecycle';
 import notificationManager from '@server/lib/notifications';
@@ -101,6 +102,7 @@ app
 
     // Load Settings
     const settings = await getSettings().load();
+    restoreFreshFilterTransition(settings.fresh);
     freshService.configure(settings.fresh);
     restartFlag.initializeSettings(settings);
     logSynchronizationMode();

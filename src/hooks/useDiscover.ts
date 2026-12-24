@@ -44,6 +44,8 @@ interface DiscoverBehaviorOptions {
   hideBlocklisted?: boolean;
   hideRequested?: boolean;
   initialSize?: number;
+  /** Local SWR cache partition; URL fragments are not sent to the server. */
+  cacheScope?: string;
 }
 
 export const DEFAULT_DISCOVER_PAGE_COUNT = 3;
@@ -77,6 +79,7 @@ const useDiscover = <
     hideBlocklisted = true,
     hideRequested = true,
     initialSize = DEFAULT_DISCOVER_PAGE_COUNT,
+    cacheScope,
   }: DiscoverBehaviorOptions = {}
 ): DiscoverResult<T, S> => {
   const settings = useSettings();
@@ -84,7 +87,7 @@ const useDiscover = <
   const { addToast } = useToasts();
   const intl = useIntl();
   const requestedBoundary = useRef<string | null>(null);
-  const queryIdentity = JSON.stringify([endpoint, options]);
+  const queryIdentity = JSON.stringify([endpoint, options, cacheScope]);
   const { data, error, size, setSize, isValidating, mutate } = useSWRInfinite<
     BaseSearchResult<T> & S
   >(
@@ -109,7 +112,7 @@ const useDiscover = <
         )
         .join('&');
 
-      return `${endpoint}?${finalQueryString}`;
+      return `${endpoint}?${finalQueryString}${cacheScope ? `#${encodeURIComponent(cacheScope)}` : ''}`;
     },
     {
       initialSize,

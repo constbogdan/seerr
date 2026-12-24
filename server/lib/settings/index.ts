@@ -214,6 +214,8 @@ export interface FreshSettings {
   excludeOriginalLanguages?: string[];
   minimumTmdbScore?: number;
   minimumTmdbVotes?: number;
+  /** Internal crash-recovery marker; not part of the public settings API. */
+  reclassificationPending?: boolean;
 }
 
 const finalFreshSettings = (value?: Partial<FreshSettings>): FreshSettings => ({
@@ -227,6 +229,7 @@ const finalFreshSettings = (value?: Partial<FreshSettings>): FreshSettings => ({
   excludeOriginalLanguages: value?.excludeOriginalLanguages ?? [],
   minimumTmdbScore: value?.minimumTmdbScore ?? 0,
   minimumTmdbVotes: value?.minimumTmdbVotes ?? 0,
+  reclassificationPending: value?.reclassificationPending ?? false,
 });
 
 interface PublicSettings {

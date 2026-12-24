@@ -53,6 +53,98 @@ const activeAnchors = (
     );
 };
 
+export const summarizeFreshQueryFacts = async (
+  database: DataSource,
+  settings: FreshSettings,
+  now: Date
+) => {
+  const fingerprint = freshContentFilterFingerprint(settings);
+  const row = await activeAnchors(database, settings, now)
+    .select('COUNT(*)', 'activeTitles')
+    .addSelect(
+      'SUM(CASE WHEN anchor."contentFilterFingerprint" = :fingerprint AND anchor."matchesContentFilters" = :yes THEN 1 ELSE 0 END)',
+      'included'
+    )
+    .addSelect(
+      'SUM(CASE WHEN anchor."contentFilterFingerprint" = :fingerprint AND anchor."matchesContentFilters" = :no THEN 1 ELSE 0 END)',
+      'excluded'
+    )
+    .addSelect(
+      'SUM(CASE WHEN anchor."contentFilterFingerprint" IS NULL OR anchor."contentFilterFingerprint" != :fingerprint THEN 1 ELSE 0 END)',
+      'stale'
+    )
+    .setParameters({ fingerprint, yes: true, no: false })
+    .getRawOne<{
+      activeTitles: string | number;
+      included: string | number;
+      excluded: string | number;
+      stale: string | number;
+    }>();
+  const activeTitles = Number(row?.activeTitles ?? 0);
+  const included = Number(row?.included ?? 0);
+  const excluded = Number(row?.excluded ?? 0);
+  return {
+    activeTitles,
+    included,
+    excluded,
+    unknown: activeTitles - included - excluded,
+    stale: Number(row?.stale ?? 0),
+  };
+};
+
+/** Reclassify persisted local facts without fetching or changing observations. */
+export const reclassifyFreshQueryFacts = async ({
+  database,
+  settings,
+  now,
+  canContinue = () => true,
+  limit = 1000,
+}: {
+  database: DataSource;
+  settings: FreshSettings;
+  now: Date;
+  canContinue?: () => boolean;
+  limit?: number;
+}) => {
+  const repository = database.getRepository(FreshDiscovery);
+  const fingerprint = freshContentFilterFingerprint(settings);
+  let recalculated = 0;
+  const stale = await activeAnchors(database, settings, now)
+    .andWhere(
+      '(anchor."contentFilterFingerprint" IS NULL OR anchor."contentFilterFingerprint" != :fingerprint)',
+      { fingerprint }
+    )
+    .orderBy('anchor.id', 'ASC')
+    .limit(limit)
+    .getMany();
+  for (const row of stale) {
+    if (!canContinue()) break;
+    const outcome = await repository
+      .createQueryBuilder()
+      .update()
+      .set({
+        matchesContentFilters: evaluateFreshContentFilters(row, settings),
+        contentFilterFingerprint: fingerprint,
+      })
+      .where('id = :id', { id: row.id })
+      .andWhere(
+        row.metadataUpdatedAt
+          ? '"metadataUpdatedAt" = :previous'
+          : '"metadataUpdatedAt" IS NULL',
+        { previous: row.metadataUpdatedAt }
+      )
+      .andWhere(
+        row.metadataPartialObservedAt
+          ? '"metadataPartialObservedAt" = :previousPartial'
+          : '"metadataPartialObservedAt" IS NULL',
+        { previousPartial: row.metadataPartialObservedAt }
+      )
+      .execute();
+    recalculated += outcome.affected ?? 0;
+  }
+  return { examined: stale.length, recalculated };
+};
+
 /** Bounded work using the existing Fresh job. Stale filter fingerprints never authorize a read. */
 export const refreshFreshQueryFacts = async ({
   database,
@@ -84,41 +176,12 @@ export const refreshFreshQueryFacts = async ({
     throw new Error('Invalid Fresh metadata batch limit');
   const repository = database.getRepository(FreshDiscovery);
   const fingerprint = freshContentFilterFingerprint(settings);
-  let recalculated = 0;
-  // Local-only, bounded reevaluation; each row carries its own applied version.
-  const stale = await activeAnchors(database, settings, now)
-    .andWhere(
-      '(anchor."contentFilterFingerprint" IS NULL OR anchor."contentFilterFingerprint" != :fingerprint)',
-      { fingerprint }
-    )
-    .orderBy('anchor.id', 'ASC')
-    .limit(1000)
-    .getMany();
-  for (const row of stale) {
-    if (!canContinue()) break;
-    const outcome = await repository
-      .createQueryBuilder()
-      .update()
-      .set({
-        matchesContentFilters: evaluateFreshContentFilters(row, settings),
-        contentFilterFingerprint: fingerprint,
-      })
-      .where('id = :id', { id: row.id })
-      .andWhere(
-        row.metadataUpdatedAt
-          ? '"metadataUpdatedAt" = :previous'
-          : '"metadataUpdatedAt" IS NULL',
-        { previous: row.metadataUpdatedAt }
-      )
-      .andWhere(
-        row.metadataPartialObservedAt
-          ? '"metadataPartialObservedAt" = :previousPartial'
-          : '"metadataPartialObservedAt" IS NULL',
-        { previousPartial: row.metadataPartialObservedAt }
-      )
-      .execute();
-    recalculated += outcome.affected ?? 0;
-  }
+  const { recalculated } = await reclassifyFreshQueryFacts({
+    database,
+    settings,
+    now,
+    canContinue,
+  });
   const due = activeAnchors(database, settings, now)
     .andWhere(
       '(anchor."metadataRetryAt" IS NULL OR anchor."metadataRetryAt" <= :now)',

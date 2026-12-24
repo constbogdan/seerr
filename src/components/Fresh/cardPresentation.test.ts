@@ -71,6 +71,9 @@ const series = {
 };
 const items = [movie, series];
 let touch = false;
+let admin = true;
+let identityValidating = false;
+let viewerId = 1;
 let routeQuery: Record<string, string | undefined> = {};
 const queryChanges: Record<string, string | undefined>[] = [];
 const filterEvents: string[] = [];
@@ -86,6 +89,7 @@ let sortControl: {
   value: string;
   onChange: (event: React.ChangeEvent<HTMLSelectElement>) => void;
 };
+let visibilityControl: typeof sortControl;
 let mediaControl: { value: string; onChange: (value: string) => void };
 const recordSelect =
   (factory: typeof jsxRuntime.jsx): typeof jsxRuntime.jsx =>
@@ -96,6 +100,11 @@ const recordSelect =
       (props as { 'aria-label'?: string })['aria-label'] === 'Sort Fresh media'
     )
       sortControl = props as typeof sortControl;
+    if (
+      type === 'select' &&
+      (props as { 'aria-label'?: string })['aria-label'] === 'Visibility'
+    )
+      visibilityControl = props as typeof visibilityControl;
     return factory(...args);
   };
 stub('react/jsx-runtime', {
@@ -127,8 +136,10 @@ stub('@app/hooks/useUser', {
   Permission,
   UserType,
   useUser: () => ({
-    user: { id: 1, userType: UserType.LOCAL },
-    hasPermission: () => true,
+    user: { id: viewerId, userType: UserType.LOCAL },
+    isValidating: identityValidating,
+    hasPermission: (permission: Permission) =>
+      permission === Permission.ADMIN ? admin : true,
   }),
 });
 stub(
@@ -218,6 +229,55 @@ const render = (child: ReactNode, locale = 'en') =>
   );
 
 describe('Fresh ratings and shared card integration', () => {
+  it('scopes administrative visibility to the current user, resets pages and hides it on permission loss', async () => {
+    const { default: Fresh } = await import('./index');
+    try {
+      routeQuery = { visibility: 'excluded', sort: 'oldest', mediaType: 'tv' };
+      let markup = render(createElement(Fresh));
+      assert.match(markup, /aria-label="Visibility"/);
+      assert.equal(visibilityControl.value, 'excluded');
+      assert.equal(
+        discoverPageKey(0, null),
+        '/api/v1/fresh?page=1&mediaType=tv&sort=oldest&visibility=excluded#fresh-admin-1'
+      );
+      visibilityControl.onChange({
+        target: { value: 'unknown' },
+      } as React.ChangeEvent<HTMLSelectElement>);
+      assert.deepEqual(filterEvents.slice(-2), ['pages:1', 'query']);
+      assert.deepEqual(queryChanges.at(-1), {
+        page: undefined,
+        visibility: 'unknown',
+      });
+      viewerId = 2;
+      render(createElement(Fresh));
+      assert.match(discoverPageKey(0, null)!, /#fresh-admin-2$/);
+      identityValidating = true;
+      markup = render(createElement(Fresh));
+      assert.doesNotMatch(markup, /aria-label="Visibility"/);
+      assert.equal(
+        discoverPageKey(0, null),
+        '/api/v1/fresh?page=1&mediaType=tv&sort=oldest'
+      );
+      identityValidating = false;
+      fetchError = new Error('permission revoked');
+      markup = render(createElement(Fresh));
+      assert.match(markup, /Fresh is temporarily unavailable/);
+      fetchError = undefined;
+      admin = false;
+      markup = render(createElement(Fresh));
+      assert.doesNotMatch(markup, /aria-label="Visibility"/);
+      assert.equal(
+        discoverPageKey(0, null),
+        '/api/v1/fresh?page=1&mediaType=tv&sort=oldest'
+      );
+    } finally {
+      admin = true;
+      identityValidating = false;
+      viewerId = 1;
+      fetchError = undefined;
+      routeQuery = {};
+    }
+  });
   it('pushes all five explicit category choices atomically while preserving URL sort', async () => {
     const { default: Fresh } = await import('./index');
     try {

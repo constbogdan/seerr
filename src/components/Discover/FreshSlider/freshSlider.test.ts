@@ -62,7 +62,9 @@ describe('Fresh native pagination integration', () => {
     assert.match(page, /value: 'movie'/);
     assert.match(page, /value: 'tv'/);
     assert.match(page, /onScrollBottom=\{discover\.fetchMore\}/);
-    assert.doesNotMatch(page, /applyFreshView|useSWR/);
+    // Cache access for session cleanup is allowed; direct SWR fetching would
+    // bypass useDiscover's native pagination and is still prohibited here.
+    assert.doesNotMatch(page, /applyFreshView|useSWR(?:Infinite)?\s*[<(]/);
   });
 
   it('renders the shared media icon segment used by the main Fresh page', () => {

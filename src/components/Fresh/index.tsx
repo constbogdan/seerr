@@ -17,7 +17,9 @@ import { ArrowPathIcon, BarsArrowDownIcon } from '@heroicons/react/24/solid';
 import type { FreshSort } from '@server/lib/fresh';
 import Link from 'next/link';
 import { useRouter } from 'next/router';
+import { useEffect, useState } from 'react';
 import { useIntl } from 'react-intl';
+import { useSWRConfig } from 'swr';
 
 const messages = defineMessages('components.Fresh', {
   fresh: 'Fresh',
@@ -39,6 +41,10 @@ const messages = defineMessages('components.Fresh', {
   mediaType: 'Media type',
   sort: 'Sort Fresh media',
   refreshing: 'Synchronizing Fresh media…',
+  visibility: 'Visibility',
+  included: 'Included',
+  excluded: 'Excluded',
+  unknown: 'Unknown',
 });
 
 const allowedSorts = new Set<FreshSort>([
@@ -60,7 +66,65 @@ export const resetFreshSortPages = (
 const Fresh = () => {
   const intl = useIntl();
   const router = useRouter();
-  const { hasPermission } = useUser();
+  const {
+    hasPermission,
+    user,
+    error: userError,
+    isValidating,
+    revalidate,
+  } = useUser();
+  const [identityNeedsReview, setIdentityNeedsReview] = useState(false);
+  const cachedAdmin = !!user && !userError && hasPermission(Permission.ADMIN);
+  useEffect(() => {
+    if (!cachedAdmin) {
+      setIdentityNeedsReview(false);
+      return;
+    }
+    let active = true;
+    let generation = 0;
+    const hide = () => {
+      generation++;
+      setIdentityNeedsReview(true);
+    };
+    const check = () => {
+      const current = ++generation;
+      setIdentityNeedsReview(true);
+      void revalidate()
+        .finally(() => {
+          if (active && current === generation) setIdentityNeedsReview(false);
+        })
+        .catch(() => undefined);
+    };
+    const visibilityChanged = () => {
+      if (document.visibilityState === 'hidden') hide();
+      else check();
+    };
+    window.addEventListener('blur', hide);
+    window.addEventListener('focus', check);
+    document.addEventListener('visibilitychange', visibilityChanged);
+    return () => {
+      active = false;
+      window.removeEventListener('blur', hide);
+      window.removeEventListener('focus', check);
+      document.removeEventListener('visibilitychange', visibilityChanged);
+    };
+  }, [cachedAdmin, revalidate]);
+  // Cached identity is not proof of current administrator permission while
+  // the session is being revalidated after focus, logout or account changes.
+  const isAdmin = cachedAdmin && !isValidating && !identityNeedsReview;
+  const userId = user?.id;
+  const { cache } = useSWRConfig();
+  useEffect(() => {
+    if (!isAdmin || userId === undefined) return;
+    const suffix = `#fresh-admin-${userId}`;
+    return () => {
+      // Remove both page and SWR Infinite aggregate records when this
+      // principal leaves the page or loses the administrative session.
+      for (const key of cache.keys()) {
+        if (typeof key === 'string' && key.endsWith(suffix)) cache.delete(key);
+      }
+    };
+  }, [cache, isAdmin, userId]);
   const updateQuery = useBatchUpdateQueryParams({ page: undefined });
   const mediaType = ['movie', 'tv'].includes(String(router.query.mediaType))
     ? String(router.query.mediaType)
@@ -72,16 +136,40 @@ const Fresh = () => {
   )
     ? String(router.query.category)
     : undefined;
+  const requestedVisibility = String(router.query.visibility ?? 'included');
+  const visibility =
+    isAdmin && ['excluded', 'unknown', 'all'].includes(requestedVisibility)
+      ? requestedVisibility
+      : 'included';
   const discover = useDiscover<
     FreshMediaResult,
     { status: FreshBrowsingStatus },
-    { mediaType: string; sort: FreshSort; category?: string }
+    {
+      mediaType: string;
+      sort: FreshSort;
+      category?: string;
+      visibility?: string;
+    }
   >(
     FRESH_API_PATH,
-    { mediaType, sort, ...(category ? { category } : {}) },
-    { initialSize: 1 }
+    {
+      mediaType,
+      sort,
+      ...(category ? { category } : {}),
+      ...(visibility !== 'included' ? { visibility } : {}),
+    },
+    {
+      initialSize: 1,
+      ...(visibility !== 'included'
+        ? { cacheScope: `fresh-admin-${user?.id}` }
+        : {}),
+    }
   );
   const status = discover.firstResultData?.status;
+  // An authorization failure must not leave a previously cached admin page
+  // visible while SWR reports the failed revalidation.
+  const adminFailure = visibility !== 'included' && discover.hasError;
+  const titles = adminFailure ? [] : discover.titles;
   const set = (key: string, value?: string) => {
     const isCategory = value === 'animation' || value === 'documentary';
     const updates =
@@ -90,17 +178,21 @@ const Fresh = () => {
             mediaType: isCategory ? undefined : value,
             category: isCategory ? value : undefined,
           }
-        : { sort: value };
+        : key === 'visibility'
+          ? { visibility: value }
+          : { sort: value };
     // Reset the departing feed before changing its key, not while SWR is already
     // fetching the new key. Ordinary remounts/Details → Back retain cached pages.
     resetFreshSortPages(
-      `${mediaType}:${category ?? ''}:${sort}`,
+      `${mediaType}:${category ?? ''}:${sort}:${visibility}`,
       key === 'mediaType'
-        ? `${updates.mediaType ?? 'all'}:${updates.category ?? ''}:${sort}`
-        : `${mediaType}:${category ?? ''}:${value ?? 'freshest'}`,
+        ? `${updates.mediaType ?? 'all'}:${updates.category ?? ''}:${sort}:${visibility}`
+        : key === 'visibility'
+          ? `${mediaType}:${category ?? ''}:${sort}:${value ?? 'included'}`
+          : `${mediaType}:${category ?? ''}:${value ?? 'freshest'}:${visibility}`,
       discover.setPageCount
     );
-    updateQuery(updates, key === 'mediaType' ? 'push' : 'replace');
+    updateQuery(updates, key === 'sort' ? 'replace' : 'push');
   };
 
   return (
@@ -121,6 +213,34 @@ const Fresh = () => {
           </span>
         </Header>
         <div className="mt-2 flex min-w-0 flex-wrap gap-2">
+          {isAdmin && (
+            <label className="flex min-w-0 items-center gap-2">
+              <span>{intl.formatMessage(messages.visibility)}</span>
+              <select
+                aria-label={intl.formatMessage(messages.visibility)}
+                value={visibility}
+                onChange={(event) =>
+                  set(
+                    'visibility',
+                    event.target.value === 'included'
+                      ? undefined
+                      : event.target.value
+                  )
+                }
+              >
+                <option value="included">
+                  {intl.formatMessage(messages.included)}
+                </option>
+                <option value="excluded">
+                  {intl.formatMessage(messages.excluded)}
+                </option>
+                <option value="unknown">
+                  {intl.formatMessage(messages.unknown)}
+                </option>
+                <option value="all">{intl.formatMessage(messages.all)}</option>
+              </select>
+            </label>
+          )}
           <MediaTypeFilter
             ariaLabel={intl.formatMessage(messages.mediaType)}
             value={category ?? mediaType}
@@ -186,8 +306,10 @@ const Fresh = () => {
             </Link>
           )}
         </div>
-      ) : (discover.error || status?.status === 'unavailable') &&
-        !discover.titles.length ? (
+      ) : (discover.error ||
+          adminFailure ||
+          status?.status === 'unavailable') &&
+        !titles.length ? (
         <div className="mt-32 text-center text-gray-400" role="alert">
           <p className="text-2xl">{intl.formatMessage(messages.unavailable)}</p>
           <Button className="mt-4" onClick={() => discover.mutate?.()}>
@@ -222,7 +344,7 @@ const Fresh = () => {
           )}
           <ListView
             showRatings
-            items={discover.titles}
+            items={titles}
             isEmpty={discover.isEmpty && status?.status !== 'preparing'}
             isLoading={
               discover.isLoadingInitialData ||

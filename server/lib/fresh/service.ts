@@ -11,9 +11,11 @@ import {
 import backgroundDatabaseWriteCoordinator from '@server/lib/backgroundDatabaseWriteCoordinator';
 import { normalizeFreshContentFilters } from '@server/lib/fresh/contentFilters';
 import { FreshEngine, freshSourceKey } from '@server/lib/fresh/engine';
+import { clearFreshFilterIncomplete } from '@server/lib/fresh/filterTransition';
 import { freshContentFilterFingerprint } from '@server/lib/fresh/queryFacts';
+import { summarizeFreshQueryFacts } from '@server/lib/fresh/queryFactsRefresh';
 import type { FreshStatus } from '@server/lib/fresh/types';
-import type { FreshSettings } from '@server/lib/settings';
+import { getSettings, type FreshSettings } from '@server/lib/settings';
 import logger from '@server/logger';
 import type { DataSource } from 'typeorm';
 
@@ -42,8 +44,12 @@ export const normalizeFreshSettings = (
 };
 export const publicFreshSettings = ({
   apiToken,
+  reclassificationPending,
   ...settings
-}: FreshSettings) => ({ ...settings, apiTokenConfigured: !!apiToken });
+}: FreshSettings) => {
+  void reclassificationPending;
+  return { ...settings, apiTokenConfigured: !!apiToken };
+};
 
 export class FreshService {
   private settings?: FreshSettings;
@@ -94,6 +100,47 @@ export class FreshService {
         if (revision !== this.configurationRevision) return;
         const result = await this.engine.run(settings);
         const now = new Date();
+        const persisted = getSettings();
+        const current = persisted.fresh;
+        if (
+          revision === this.configurationRevision &&
+          !result.cancelled &&
+          current.reclassificationPending &&
+          freshSourceKey(current) === freshSourceKey(settings) &&
+          freshContentFilterFingerprint(current) ===
+            freshContentFilterFingerprint(settings)
+        ) {
+          const summary = await summarizeFreshQueryFacts(
+            this.database,
+            settings,
+            now
+          );
+          if (
+            summary.stale === 0 &&
+            revision === this.configurationRevision &&
+            persisted.fresh === current
+          ) {
+            persisted.fresh = { ...current, reclassificationPending: false };
+            const finalized = persisted.fresh;
+            try {
+              await persisted.save();
+              if (
+                revision === this.configurationRevision &&
+                persisted.fresh === finalized
+              )
+                clearFreshFilterIncomplete(
+                  `${freshSourceKey(settings)}:${freshContentFilterFingerprint(settings)}`
+                );
+            } catch (error) {
+              if (
+                revision === this.configurationRevision &&
+                persisted.fresh === finalized
+              )
+                persisted.fresh = { ...current, reclassificationPending: true };
+              throw error;
+            }
+          }
+        }
         const pending = requireComplete
           ? await this.database
               .getRepository(FreshWork)

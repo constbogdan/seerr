@@ -3,6 +3,11 @@ import FreshDiscovery from '@server/entity/FreshDiscovery';
 import Media from '@server/entity/Media';
 import { freshSourceKey } from '@server/lib/fresh/engine';
 import {
+  clearFreshFilterIncomplete,
+  runFreshFilterTransition,
+} from '@server/lib/fresh/filterTransition';
+import { getFreshMembership } from '@server/lib/fresh/membership';
+import {
   FreshPermanentAbsenceCache,
   freshPresentationKey,
   resolveFreshPresentationOutcomes,
@@ -13,14 +18,16 @@ import {
   evaluateFreshContentFilters,
   freshContentFilterFingerprint,
 } from '@server/lib/fresh/queryFacts';
-import freshService from '@server/lib/fresh/service';
+import { refreshFreshQueryFacts } from '@server/lib/fresh/queryFactsRefresh';
+import freshService, { FreshService } from '@server/lib/fresh/service';
 import type { FreshStatus } from '@server/lib/fresh/types';
 import { Permission } from '@server/lib/permissions';
 import type { FreshSettings } from '@server/lib/settings';
 import { getSettings } from '@server/lib/settings';
 import { isAuthenticated } from '@server/middleware/auth';
 import { createFreshRoutes } from '@server/routes/fresh';
-import freshSettingsRoutes, {
+import {
+  createFreshSettingsRoutes,
   mergeFreshSettingsUpdate,
 } from '@server/routes/settings/fresh';
 import {
@@ -162,7 +169,7 @@ describe('Fresh V2 API contract', () => {
     server.use(
       '/api/v1/settings/fresh',
       isAuthenticated(Permission.ADMIN),
-      freshSettingsRoutes
+      createFreshSettingsRoutes(database)
     );
     server.use(
       (
@@ -269,6 +276,105 @@ describe('Fresh V2 API contract', () => {
       .get('/api/v1/settings/fresh')
       .set('x-test-role', 'user');
     assert.equal(unauthorized.status, 403, JSON.stringify(unauthorized.body));
+  });
+
+  it('restricts non-included visibility to administrators and rejects ambiguous values', async () => {
+    const server = app();
+    for (const value of ['excluded', 'unknown', 'all']) {
+      const denied = await request(server)
+        .get(`/api/v1/fresh?visibility=${value}`)
+        .set('x-test-role', 'user');
+      assert.equal(denied.status, 403, value);
+      assert.ok(!JSON.stringify(denied.body).includes('results'));
+      const allowed = await request(server)
+        .get(`/api/v1/fresh?visibility=${value}`)
+        .set('x-test-role', 'admin');
+      assert.equal(allowed.status, 200, JSON.stringify(allowed.body));
+      assert.match(allowed.headers['cache-control'], /no-store/);
+    }
+    for (const query of ['', '?visibility=included']) {
+      const response = await request(server)
+        .get(`/api/v1/fresh${query}`)
+        .set('x-test-role', 'user');
+      assert.equal(response.status, 200);
+    }
+    for (const query of [
+      'visibility=invalid',
+      'visibility=',
+      'visibility=all&visibility=included',
+      'visibility[]=all',
+    ]) {
+      const response = await request(server)
+        .get(`/api/v1/fresh?${query}`)
+        .set('x-test-role', 'admin');
+      assert.equal(response.status, 400, query);
+    }
+  });
+
+  it('partitions current, stale and unknown facts without bypassing typed blocklists or active windows', async () => {
+    configured = { ...fixtureSettings, excludeGenreIds: [35] };
+    const repository = database.getRepository(FreshDiscovery);
+    const included = await add(1);
+    const excluded = await add(2);
+    const unknown = await add(3);
+    const stale = await add(4);
+    const blocked = await add(5);
+    await add(6, 'movie', 400);
+    const oldSeries = await add(1, 'tv', 400);
+    await add(1, 'tv', 1, 'season:1');
+    await add(1, 'tv', 1, 'season:2');
+    const fp = freshContentFilterFingerprint(configured);
+    for (const row of [included, oldSeries, blocked])
+      await repository.update(row.id, {
+        contentFilterFingerprint: fp,
+        matchesContentFilters: true,
+      });
+    await repository.update(excluded.id, {
+      contentFilterFingerprint: fp,
+      matchesContentFilters: false,
+      isAnimation: true,
+    });
+    await repository.update(unknown.id, {
+      contentFilterFingerprint: fp,
+      matchesContentFilters: null,
+      metadataUnavailableAt: new Date(referenceNow),
+    });
+    await repository.update(stale.id, {
+      contentFilterFingerprint: 'stale',
+      matchesContentFilters: false,
+    });
+    await database.query(`INSERT INTO blocklist VALUES (5, 'movie')`);
+    const batches: number[] = [];
+    presentation = async (rows) => {
+      batches.push(rows.length);
+      return new Map();
+    };
+    const server = app();
+    const get = (query: string) =>
+      request(server).get(`/api/v1/fresh?${query}`).set('x-test-role', 'admin');
+    for (const [view, count] of [
+      ['included', 2],
+      ['excluded', 1],
+      ['unknown', 2],
+      ['all', 5],
+    ] as const) {
+      const response = await get(`visibility=${view}`);
+      assert.equal(response.status, 200, JSON.stringify(response.body));
+      assert.equal(response.body.status.itemCount, count, view);
+      assert.equal(response.body.totalResults, count, view);
+    }
+    const animation = await get('visibility=excluded&category=animation');
+    assert.equal(animation.body.status.itemCount, 1);
+    assert.equal(animation.body.totalResults, 1);
+    const tv = await get('visibility=all&mediaType=tv');
+    assert.equal(tv.body.status.itemCount, 5);
+    assert.equal(tv.body.totalResults, 1);
+    assert.ok(batches.every((size) => size <= 20));
+    configured = { ...fixtureSettings };
+    assert.equal((await get('visibility=included')).body.totalResults, 5);
+    assert.equal((await get('visibility=excluded')).body.totalResults, 0);
+    assert.equal((await get('visibility=unknown')).body.totalResults, 0);
+    assert.equal((await get('visibility=all')).body.totalResults, 5);
   });
 
   it('filters persisted Animation and Documentary anchors before pages and preserves old Series anchors, typed IDs and existing restrictions', async () => {
@@ -1188,6 +1294,405 @@ describe('Fresh V2 API contract', () => {
       2,
       'each selected page is enriched rather than the whole population'
     );
+  });
+  it('does not expose a false empty feed or false absence during a filter transition', async () => {
+    await add(1);
+    let release!: () => void;
+    let started!: () => void;
+    const entered = new Promise<void>((resolve) => (started = resolve));
+    const hold = new Promise<void>((resolve) => (release = resolve));
+    const transition = runFreshFilterTransition(async (guardReads) => {
+      guardReads();
+      started();
+      await hold;
+    });
+    await entered;
+    try {
+      const feed = await request(app())
+        .get('/api/v1/fresh')
+        .set('x-test-role', 'user');
+      assert.equal(feed.status, 503);
+      const membership = await getFreshMembership(
+        [{ mediaType: 'movie', tmdbId: 1 }],
+        'en',
+        { database, settings: configured }
+      );
+      assert.deepEqual([...membership.values()], ['unknown']);
+      configured = { ...configured, enabled: false };
+      const disabledFeed = await request(app())
+        .get('/api/v1/fresh')
+        .set('x-test-role', 'user');
+      assert.equal(disabledFeed.status, 200);
+      const disabledMembership = await getFreshMembership(
+        [{ mediaType: 'movie', tmdbId: 1 }],
+        'en',
+        { database, settings: configured }
+      );
+      assert.deepEqual([...disabledMembership.values()], ['absent']);
+    } finally {
+      release();
+      await transition;
+    }
+  });
+  it('keeps Fresh readable during an unrelated settings save', async () => {
+    const applicationSettings = getSettings();
+    const previous = applicationSettings.fresh;
+    applicationSettings.fresh = { ...fixtureSettings };
+    let release!: () => void;
+    let started!: () => void;
+    const entered = new Promise<void>((resolve) => (started = resolve));
+    const hold = new Promise<void>((resolve) => (release = resolve));
+    mock.method(applicationSettings, 'save', async () => {
+      started();
+      await hold;
+    });
+    mock.method(freshService, 'configure', () => undefined);
+    try {
+      await add(1);
+      const server = app();
+      const save = request(server)
+        .put('/api/v1/settings/fresh')
+        .set('x-test-role', 'admin')
+        .send({ ...fixtureSettings, cachedFilterName: 'Updated name' })
+        .then((response) => response);
+      await entered;
+      const feed = await request(server)
+        .get('/api/v1/fresh')
+        .set('x-test-role', 'user');
+      assert.equal(feed.status, 200);
+      assert.equal(feed.body.totalResults, 1);
+      release();
+      assert.equal((await save).status, 200);
+    } finally {
+      release();
+      applicationSettings.fresh = previous;
+    }
+  });
+  it('guards reads while an administrator changes the active source', async () => {
+    const applicationSettings = getSettings();
+    const previous = applicationSettings.fresh;
+    applicationSettings.fresh = { ...fixtureSettings };
+    let release!: () => void;
+    let started!: () => void;
+    const entered = new Promise<void>((resolve) => (started = resolve));
+    const hold = new Promise<void>((resolve) => (release = resolve));
+    mock.method(applicationSettings, 'save', async () => {
+      started();
+      await hold;
+    });
+    mock.method(freshService, 'configure', () => undefined);
+    try {
+      const server = app();
+      const save = request(server)
+        .put('/api/v1/settings/fresh')
+        .set('x-test-role', 'admin')
+        .send({ ...fixtureSettings, filterId: 8 })
+        .then((response) => response);
+      await entered;
+      const feed = await request(server)
+        .get('/api/v1/fresh')
+        .set('x-test-role', 'user');
+      assert.equal(feed.status, 503);
+      release();
+      assert.equal((await save).status, 200);
+      assert.equal(applicationSettings.fresh.filterId, 8);
+    } finally {
+      release();
+      applicationSettings.fresh = previous;
+    }
+  });
+  it('immediately reclassifies the feed after an admin changes and restores a filter', async () => {
+    const applicationSettings = getSettings();
+    const previous = applicationSettings.fresh;
+    applicationSettings.fresh = { ...fixtureSettings };
+    mock.method(applicationSettings, 'save', async () => undefined);
+    mock.method(freshService, 'configure', () => undefined);
+    try {
+      const first = await add(1);
+      const second = await add(2);
+      await database.getRepository(FreshDiscovery).update(first.id, {
+        genreIds: [16],
+        originalLanguage: 'en',
+        voteAverage: 4,
+        voteCount: 50,
+      });
+      await database.getRepository(FreshDiscovery).update(second.id, {
+        genreIds: [35],
+        originalLanguage: 'fr',
+        voteAverage: 8,
+        voteCount: 200,
+      });
+      const server = app();
+      for (const [filters, expected] of [
+        [{ excludeGenreIds: [16] }, 1],
+        [{ excludeGenreIds: [] }, 2],
+        [{ excludeOriginalLanguages: ['fr'] }, 1],
+        [{ minimumTmdbScore: 6 }, 1],
+        [{ minimumTmdbScore: 9 }, 0],
+        [{ minimumTmdbVotes: 100 }, 1],
+        [{ minimumTmdbVotes: 0 }, 2],
+        [{ excludeGenreIds: [16], excludeOriginalLanguages: ['fr'] }, 0],
+      ] as const) {
+        const response = await request(server)
+          .put('/api/v1/settings/fresh')
+          .set('x-test-role', 'admin')
+          .send(
+            Object.assign(
+              {},
+              fixtureSettings,
+              {
+                excludeGenreIds: [],
+                excludeOriginalLanguages: [],
+                minimumTmdbScore: 0,
+                minimumTmdbVotes: 0,
+              },
+              filters
+            )
+          );
+        assert.equal(response.status, 200, JSON.stringify(response.body));
+        configured = applicationSettings.fresh;
+        const feed = await request(server)
+          .get('/api/v1/fresh')
+          .set('x-test-role', 'user');
+        assert.equal(feed.status, 200);
+        assert.equal(feed.body.totalResults, expected);
+        const includedView = await request(server)
+          .get('/api/v1/fresh?visibility=included')
+          .set('x-test-role', 'admin');
+        const excludedView = await request(server)
+          .get('/api/v1/fresh?visibility=excluded')
+          .set('x-test-role', 'admin');
+        const unknownView = await request(server)
+          .get('/api/v1/fresh?visibility=unknown')
+          .set('x-test-role', 'admin');
+        const allView = await request(server)
+          .get('/api/v1/fresh?visibility=all')
+          .set('x-test-role', 'admin');
+        assert.equal(includedView.body.totalResults, expected);
+        assert.equal(excludedView.body.totalResults, 2 - expected);
+        assert.equal(unknownView.body.totalResults, 0);
+        assert.equal(allView.body.totalResults, 2);
+        assert.deepEqual(
+          [...includedView.body.results, ...excludedView.body.results]
+            .map((item: { id: number }) => item.id)
+            .sort(),
+          [1, 2]
+        );
+        const membership = await getFreshMembership(
+          [
+            { mediaType: 'movie', tmdbId: 1 },
+            { mediaType: 'movie', tmdbId: 2 },
+          ],
+          'en',
+          { database, settings: configured }
+        );
+        assert.equal(
+          [...membership.values()].filter((value) => value === 'member').length,
+          expected
+        );
+      }
+    } finally {
+      applicationSettings.fresh = previous;
+    }
+  });
+  it('reports an incomplete saved transition and recovers through the existing worker', async () => {
+    const applicationSettings = getSettings();
+    const previous = applicationSettings.fresh;
+    applicationSettings.fresh = { ...fixtureSettings };
+    mock.method(applicationSettings, 'save', async () => undefined);
+    mock.method(freshService, 'configure', () => undefined);
+    const next = { ...fixtureSettings, excludeGenreIds: [16] };
+    const identity = `${freshSourceKey(next)}:${freshContentFilterFingerprint(next)}`;
+    try {
+      const row = await add(1);
+      await database.getRepository(FreshDiscovery).update(row.id, {
+        genreIds: [],
+        metadataUpdatedAt: new Date(),
+      });
+      const server = app();
+      const failure = mock.method(database, 'getRepository', () => {
+        throw new Error('injected database failure');
+      });
+      const response = await request(server)
+        .put('/api/v1/settings/fresh')
+        .set('x-test-role', 'admin')
+        .send(next);
+      failure.mock.restore();
+      assert.equal(response.status, 503);
+      assert.deepEqual(applicationSettings.fresh.excludeGenreIds, [16]);
+      configured = applicationSettings.fresh;
+      assert.equal(
+        (await request(server).get('/api/v1/fresh').set('x-test-role', 'user'))
+          .status,
+        503
+      );
+      let providerCalls = 0;
+      const service = new FreshService(
+        {
+          run: async (settings) => {
+            await refreshFreshQueryFacts({
+              database,
+              settings,
+              now: new Date(),
+              provider: {
+                getMediaSummary: async () => {
+                  providerCalls++;
+                  throw new Error('unexpected provider call');
+                },
+              },
+            });
+            return {
+              sourceFailed: false,
+              backfillComplete: true,
+              cancelled: false,
+            } as never;
+          },
+          cancel: () => undefined,
+        },
+        database
+      );
+      service.configure(next);
+      await service.sync();
+      assert.equal(providerCalls, 0);
+      const feed = await request(server)
+        .get('/api/v1/fresh')
+        .set('x-test-role', 'user');
+      assert.equal(feed.status, 200);
+      assert.equal(feed.body.totalResults, 1);
+    } finally {
+      clearFreshFilterIncomplete(identity);
+      applicationSettings.fresh = previous;
+    }
+  });
+  it('serializes overlapping administrative filter saves without losing the later configuration', async () => {
+    const applicationSettings = getSettings();
+    const previous = applicationSettings.fresh;
+    applicationSettings.fresh = { ...fixtureSettings };
+    let release!: () => void;
+    let started!: () => void;
+    const entered = new Promise<void>((resolve) => (started = resolve));
+    const hold = new Promise<void>((resolve) => (release = resolve));
+    let saves = 0;
+    mock.method(applicationSettings, 'save', async () => {
+      if (++saves === 1) {
+        started();
+        await hold;
+      }
+    });
+    mock.method(freshService, 'configure', () => undefined);
+    try {
+      const row = await add(1);
+      await database
+        .getRepository(FreshDiscovery)
+        .update(row.id, { genreIds: [35] });
+      const server = app();
+      const first = request(server)
+        .put('/api/v1/settings/fresh')
+        .set('x-test-role', 'admin')
+        .send({ ...fixtureSettings, excludeGenreIds: [16] })
+        .then((response) => response);
+      await entered;
+      const second = request(server)
+        .put('/api/v1/settings/fresh')
+        .set('x-test-role', 'admin')
+        .send({ ...fixtureSettings, excludeGenreIds: [35] })
+        .then((response) => response);
+      release();
+      const results = await Promise.all([first, second]);
+      assert.deepEqual(
+        results.map((response) => response.status),
+        [200, 200]
+      );
+      assert.deepEqual(applicationSettings.fresh.excludeGenreIds, [35]);
+      configured = applicationSettings.fresh;
+      const feed = await request(server)
+        .get('/api/v1/fresh')
+        .set('x-test-role', 'user');
+      assert.equal(feed.status, 200);
+      assert.equal(feed.body.totalResults, 0);
+    } finally {
+      release();
+      applicationSettings.fresh = previous;
+    }
+  });
+  it('immediately reclassifies a production-shaped active catalog using local facts', async () => {
+    const applicationSettings = getSettings();
+    const previous = applicationSettings.fresh;
+    applicationSettings.fresh = { ...fixtureSettings };
+    mock.method(applicationSettings, 'save', async () => undefined);
+    mock.method(freshService, 'configure', () => undefined);
+    let synchronizationCalls = 0;
+    mock.method(freshService, 'sync', async () => {
+      synchronizationCalls++;
+    });
+    try {
+      const now = new Date(referenceNow);
+      const anchors = Array.from({ length: 834 }, (_, index) => {
+        const movie = index < 634;
+        return {
+          sourceKey: freshSourceKey(fixtureSettings),
+          mediaType: movie ? ('movie' as const) : ('tv' as const),
+          tmdbId: movie ? index + 1 : index - 633,
+          eventKey: movie ? 'movie' : 'series',
+          title: 'Synthetic fixture',
+          discoveredAt: now,
+          visibleUntil: now,
+          genreIds: index === 833 ? null : index >= 728 ? [16] : [],
+        };
+      });
+      const seasons = Array.from({ length: 233 }, (_, index) => ({
+        sourceKey: freshSourceKey(fixtureSettings),
+        mediaType: 'tv' as const,
+        tmdbId: (index % 200) + 1,
+        eventKey: `season:${Math.floor(index / 200) + 1}`,
+        title: 'Synthetic season',
+        discoveredAt: now,
+        visibleUntil: now,
+      }));
+      const rows = [...anchors, ...seasons];
+      for (let offset = 0; offset < rows.length; offset += 200)
+        await database
+          .getRepository(FreshDiscovery)
+          .insert(rows.slice(offset, offset + 200));
+      const server = app();
+      const start = performance.now();
+      const response = await request(server)
+        .put('/api/v1/settings/fresh')
+        .set('x-test-role', 'admin')
+        .send({ ...fixtureSettings, excludeGenreIds: [16] });
+      const elapsedMs = performance.now() - start;
+      assert.equal(response.status, 200, JSON.stringify(response.body));
+      configured = applicationSettings.fresh;
+      const feed = await request(server)
+        .get('/api/v1/fresh')
+        .set('x-test-role', 'user');
+      assert.equal(feed.status, 200);
+      assert.equal(feed.body.totalResults, 728);
+      for (const [visibility, expected] of [
+        ['included', 728],
+        ['excluded', 105],
+        ['unknown', 1],
+        ['all', 834],
+      ] as const) {
+        const view = await request(server)
+          .get(`/api/v1/fresh?visibility=${visibility}`)
+          .set('x-test-role', 'admin');
+        assert.equal(view.status, 200, JSON.stringify(view.body));
+        assert.equal(view.body.status.itemCount, expected, visibility);
+        assert.equal(view.body.totalResults, expected, visibility);
+        assert.equal(view.body.results.length, Math.min(20, expected));
+      }
+      assert.equal(synchronizationCalls, 0);
+      process.stdout.write(
+        JSON.stringify({
+          fixture: 'settings-save-834',
+          elapsedMs,
+          synchronizationCalls,
+        }) + '\n'
+      );
+    } finally {
+      applicationSettings.fresh = previous;
+    }
   });
   it('validates content settings through the HTTP contract without configuring synchronization', async () => {
     for (const invalid of [

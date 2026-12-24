@@ -9,6 +9,10 @@ import dataSource from '@server/datasource';
 import Media from '@server/entity/Media';
 import { resolveFreshCatalogPresentation } from '@server/lib/fresh/catalogPresentation';
 import { hasFreshContentFilters } from '@server/lib/fresh/contentFilters';
+import {
+  freshFilterReadIsCurrent,
+  freshFilterReadRevision,
+} from '@server/lib/fresh/filterTransition';
 import { buildFreshPopulationQuery } from '@server/lib/fresh/population';
 import {
   freshPresentationKey,
@@ -17,6 +21,7 @@ import {
 import { freshContentFilterFingerprint } from '@server/lib/fresh/queryFacts';
 import freshService from '@server/lib/fresh/service';
 import { isFreshMetricSort, type FreshSort } from '@server/lib/fresh/types';
+import { Permission } from '@server/lib/permissions';
 import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
 import { mapMovieResult, mapTvResult } from '@server/models/Search';
@@ -36,6 +41,22 @@ export const createFreshRoutes = ({
 } = {}) => {
   const freshRoutes = Router();
   freshRoutes.get('/', async (req, res, next) => {
+    // Administrative catalogs must never enter a shared HTTP cache.
+    res.set('Cache-Control', 'private, no-store');
+    const visibility = req.query.visibility ?? 'included';
+    if (
+      typeof visibility !== 'string' ||
+      !['included', 'excluded', 'unknown', 'all'].includes(visibility)
+    )
+      return next({ status: 400, message: 'Invalid Fresh visibility.' });
+    if (visibility !== 'included' && !req.user?.hasPermission(Permission.ADMIN))
+      return next({
+        status: 403,
+        message: 'Administrator permission required.',
+      });
+    const filterRevision = freshFilterReadRevision();
+    if (filterRevision === undefined && readSettings().enabled)
+      return next({ status: 503, message: 'Fresh filters are being updated.' });
     let stage = 'settings';
     const category = req.query.category;
     if (
@@ -54,6 +75,11 @@ export const createFreshRoutes = ({
         1,
         Math.min(1000000, Math.trunc(Number(req.query.page) || 1))
       );
+      if (settings.enabled && !freshFilterReadIsCurrent(filterRevision))
+        return next({
+          status: 503,
+          message: 'Fresh filters are being updated.',
+        });
       if (!settings.enabled)
         return res.json({
           page,
@@ -97,11 +123,26 @@ export const createFreshRoutes = ({
         .createQueryBuilder()
         .select('population.*')
         .from('population', 'population');
-      if (filtered)
+      if (filtered && visibility === 'included')
         eligible.where(
           'population."contentFilterFingerprint" = :fingerprint AND population."matchesContentFilters" = :matches',
           { fingerprint, matches: true }
         );
+      else if (filtered && visibility === 'excluded')
+        eligible.where(
+          'population."contentFilterFingerprint" = :fingerprint AND population."matchesContentFilters" = :excluded',
+          { fingerprint, excluded: false }
+        );
+      else if (filtered && visibility === 'unknown')
+        eligible.where(
+          '(population."contentFilterFingerprint" IS NULL OR population."contentFilterFingerprint" != :fingerprint OR population."matchesContentFilters" IS NULL)',
+          { fingerprint }
+        );
+      else if (
+        !filtered &&
+        (visibility === 'excluded' || visibility === 'unknown')
+      )
+        eligible.where('1 = 0');
       const browsable = database
         .createQueryBuilder()
         .select('eligible.*')
@@ -155,6 +196,7 @@ export const createFreshRoutes = ({
           ...query.getParameters(),
           fingerprint,
           matches: true,
+          excluded: false,
           browseMediaType: mediaType,
           classified: true,
         });
@@ -194,6 +236,7 @@ export const createFreshRoutes = ({
       // result during a running job. An unresolved record must not keep the
       // feed unavailable indefinitely after that bounded job ends.
       if (
+        visibility === 'included' &&
         status.refreshing &&
         totalResults === 0 &&
         Number(result[0]?.unattemptedResults ?? 0) > 0
@@ -264,6 +307,11 @@ export const createFreshRoutes = ({
         );
         return { ...result, freshFirstSeenAt: date.toISOString() };
       });
+      if (!freshFilterReadIsCurrent(filterRevision))
+        return next({
+          status: 503,
+          message: 'Fresh filters are being updated.',
+        });
       return res.json({
         page,
         totalPages: Math.ceil(totalResults / FRESH_PAGE_SIZE),
