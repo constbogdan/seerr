@@ -1,6 +1,10 @@
 import dataSource from '@server/datasource';
 import { hasFreshContentFilters } from '@server/lib/fresh/contentFilters';
 import {
+  freshFilterReadIsCurrent,
+  freshFilterReadRevision,
+} from '@server/lib/fresh/filterTransition';
+import {
   buildFreshPopulationQuery,
   type FreshIdentity,
 } from '@server/lib/fresh/population';
@@ -31,6 +35,12 @@ export const getFreshMembership = async (
   if (!items.length) return result;
   const settings = options.settings ?? getSettings().fresh;
   if (!settings.enabled) return result;
+  const filterRevision = freshFilterReadRevision();
+  const unknown = () =>
+    new Map(
+      items.map((item) => [freshPresentationKey(item), 'unknown' as const])
+    );
+  if (filterRevision === undefined) return unknown();
   const rows = await buildFreshPopulationQuery(
     options.database ?? dataSource,
     settings,
@@ -45,6 +55,7 @@ export const getFreshMembership = async (
     contentFilterFingerprint: string | null;
     metadataUnavailableAt: string | Date | null;
   }>();
+  if (!freshFilterReadIsCurrent(filterRevision)) return unknown();
   const candidates = rows.map((row) => ({
     ...row,
     tmdbId: Number(row.tmdbId),

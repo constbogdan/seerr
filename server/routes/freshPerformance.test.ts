@@ -81,7 +81,10 @@ it('bounds selected-page presentation and 100-key membership for 700 active titl
     const baselineMs = performance.now() - startBaseline;
     const app = express();
     app.use((req, _res, next) => {
-      req.user = { id: 1 } as Express.Request['user'];
+      req.user = {
+        id: 1,
+        hasPermission: () => true,
+      } as unknown as Express.Request['user'];
       next();
     });
     app.use(
@@ -243,6 +246,16 @@ it('bounds selected-page presentation and 100-key membership for 700 active titl
     assert.equal(large.status, 200, JSON.stringify(large.body));
     assert.equal(large.body.totalResults, 5001);
     assert.equal(large.body.results.length, 20);
+    const adminStarted = performance.now();
+    const all = await request(app).get('/fresh?visibility=all&sort=vote_count');
+    const adminAllMs = performance.now() - adminStarted;
+    assert.equal(all.status, 200);
+    assert.equal(all.body.totalResults, 5001);
+    assert.equal(all.body.results.length, 20);
+    const excluded = await request(app).get('/fresh?visibility=excluded');
+    const unknown = await request(app).get('/fresh?visibility=unknown');
+    assert.equal(excluded.body.totalResults, 0);
+    assert.equal(unknown.body.totalResults, 0);
     process.stdout.write(
       JSON.stringify({
         baselineCandidates: 700,
@@ -260,6 +273,7 @@ it('bounds selected-page presentation and 100-key membership for 700 active titl
         backgroundCalls,
         backgroundMs,
         largePopulation: 5001,
+        adminAllMs,
         queryPlan: queryPlan.map((row: { detail: string }) => row.detail),
       }) + '\n'
     );

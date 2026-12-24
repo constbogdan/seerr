@@ -1,7 +1,10 @@
 import FreshDiscovery from '@server/entity/FreshDiscovery';
 import { getFreshMembership } from '@server/lib/fresh/membership';
 import { freshSourceKey } from '@server/lib/fresh/normalize';
-import { refreshFreshQueryFacts } from '@server/lib/fresh/queryFactsRefresh';
+import {
+  reclassifyFreshQueryFacts,
+  refreshFreshQueryFacts,
+} from '@server/lib/fresh/queryFactsRefresh';
 import {
   createFixtureDatabase,
   fixtureSettings,
@@ -9,6 +12,88 @@ import {
 import { AxiosError, type InternalAxiosRequestConfig } from 'axios';
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
+
+it('reclassifies more than one bounded batch from local facts without changing observations', async () => {
+  const database = await createFixtureDatabase();
+  const now = new Date();
+  const settings = { ...fixtureSettings, excludeGenreIds: [16] };
+  const repository = database.getRepository(FreshDiscovery);
+  try {
+    for (let offset = 0; offset < 1002; offset += 200) {
+      await repository.insert(
+        Array.from({ length: Math.min(200, 1002 - offset) }, (_, index) => ({
+          sourceKey: freshSourceKey(settings),
+          mediaType: 'movie' as const,
+          tmdbId: offset + index + 1,
+          eventKey: 'movie',
+          title: 'Fixture',
+          discoveredAt: now,
+          visibleUntil: now,
+          genreIds: index % 2 ? [16] : [],
+          metadataUpdatedAt: now,
+        }))
+      );
+    }
+    const first = await reclassifyFreshQueryFacts({ database, settings, now });
+    const second = await reclassifyFreshQueryFacts({ database, settings, now });
+    const third = await reclassifyFreshQueryFacts({ database, settings, now });
+    assert.deepEqual(
+      [first.recalculated, second.recalculated, third.examined],
+      [1000, 2, 0]
+    );
+    assert.equal(
+      await repository.countBy({ matchesContentFilters: true }),
+      501
+    );
+    const row = await repository.findOneByOrFail({ tmdbId: 1 });
+    assert.equal(row.metadataUpdatedAt?.getTime(), now.getTime());
+    assert.equal(row.metadataAttempts, null);
+  } finally {
+    await database.destroy();
+  }
+});
+
+it('measures bounded local reclassification at representative active sizes', async () => {
+  for (const size of [100, 834, 2000, 5000]) {
+    const database = await createFixtureDatabase();
+    const now = new Date();
+    const settings = { ...fixtureSettings, excludeGenreIds: [16] };
+    try {
+      for (let offset = 0; offset < size; offset += 200)
+        await database.getRepository(FreshDiscovery).insert(
+          Array.from({ length: Math.min(200, size - offset) }, (_, index) => ({
+            sourceKey: freshSourceKey(settings),
+            mediaType: 'movie' as const,
+            tmdbId: offset + index + 1,
+            eventKey: 'movie',
+            title: 'Synthetic fixture',
+            discoveredAt: now,
+            visibleUntil: now,
+            genreIds: index % 2 ? [16] : [],
+          }))
+        );
+      let total = 0;
+      const start = performance.now();
+      for (;;) {
+        const batch = await reclassifyFreshQueryFacts({
+          database,
+          settings,
+          now,
+        });
+        total += batch.recalculated;
+        if (!batch.examined) break;
+      }
+      const elapsedMs = performance.now() - start;
+      assert.equal(total, size);
+      process.stdout.write(
+        JSON.stringify({ fixture: 'local-reclassification', size, elapsedMs }) +
+          '\n'
+      );
+    } finally {
+      await database.destroy();
+    }
+  }
+});
 
 it('evaluates relevant partial facts without overwriting prior evidence or fabricating freshness', async () => {
   const database = await createFixtureDatabase();

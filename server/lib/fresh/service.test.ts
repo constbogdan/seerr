@@ -8,7 +8,7 @@ import {
   FreshService,
   normalizeFreshSettings,
 } from '@server/lib/fresh/service';
-import Settings from '@server/lib/settings';
+import Settings, { getSettings } from '@server/lib/settings';
 import {
   createFixtureDatabase,
   fixtureSettings,
@@ -17,6 +17,44 @@ import assert from 'node:assert/strict';
 import { describe, it, mock } from 'node:test';
 
 describe('Fresh V2 coordination and containment', () => {
+  it('does not overwrite a concurrent administrative settings save during recovery', async () => {
+    const database = await createFixtureDatabase();
+    const shared = getSettings();
+    const previous = shared.fresh;
+    shared.fresh = { ...fixtureSettings, reclassificationPending: true };
+    let writes = 0;
+    const save = mock.method(shared, 'save', async () => {
+      writes++;
+    });
+    let changed = false;
+    const logger = mock.method(database.logger, 'logQuery', (query: string) => {
+      if (!changed && query.includes('"stale"')) {
+        changed = true;
+        shared.fresh = { ...shared.fresh, cachedFilterName: 'Concurrent save' };
+      }
+    });
+    try {
+      const service = new FreshService(
+        {
+          run: async () => ({ cancelled: false }) as never,
+          cancel: () => undefined,
+        },
+        database,
+        new SynchronizationPolicy('normal')
+      );
+      service.configure(fixtureSettings);
+      await service.sync();
+      assert.equal(changed, true);
+      assert.equal(shared.fresh.cachedFilterName, 'Concurrent save');
+      assert.equal(shared.fresh.reclassificationPending, true);
+      assert.equal(writes, 0);
+    } finally {
+      logger.mock.restore();
+      save.mock.restore();
+      shared.fresh = previous;
+      await database.destroy();
+    }
+  });
   it('preserves the 7-day default and saved visibility while accepting the extended range', () => {
     assert.equal(new Settings().fresh.freshVisibilityDays, 7);
     for (const days of [7, 90, 91, 365])

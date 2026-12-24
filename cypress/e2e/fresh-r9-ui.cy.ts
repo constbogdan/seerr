@@ -136,3 +136,67 @@ describe('Fresh V2 settings', () => {
     });
   });
 });
+
+describe('Fresh administrator session isolation', () => {
+  it('hides cached administrator results while a changed session is revalidated', () => {
+    cy.intercept('GET', '/api/v1/fresh?*', (request) => {
+      const visibility = request.query.visibility || 'included';
+      request.reply({
+        page: 1,
+        totalPages: 1,
+        totalResults: 1,
+        results: [
+          {
+            id: 101,
+            mediaType: 'movie',
+            title: `Fixture ${visibility}`,
+            originalTitle: `Fixture ${visibility}`,
+            releaseDate: '2026-01-01',
+            adult: false,
+            video: false,
+            popularity: 1,
+            voteCount: 123,
+            voteAverage: 7,
+            genreIds: [],
+            overview: '',
+            originalLanguage: 'en',
+            posterPath: null,
+            backdropPath: null,
+            freshFirstSeenAt: '2026-01-01T00:00:00.000Z',
+          },
+        ],
+        status: {
+          status: 'ready',
+          refreshing: false,
+          backfillComplete: true,
+          itemCount: 1,
+          pendingWork: 0,
+        },
+      });
+    }).as('freshVisibility');
+    cy.loginAsAdmin();
+    cy.visit('/fresh?visibility=excluded');
+    cy.contains('Fixture excluded').should('exist');
+    cy.request('POST', '/api/v1/auth/logout');
+    cy.request('POST', '/api/v1/auth/local', {
+      email: Cypress.expose('USER_EMAIL'),
+      password: Cypress.expose('USER_PASSWORD'),
+    });
+    cy.request('/api/v1/auth/me').then(({ body }) => {
+      cy.intercept('GET', '/api/v1/auth/me', {
+        statusCode: 200,
+        body,
+        delay: 3000,
+      }).as('freshIdentity');
+    });
+    cy.window().trigger('focus');
+    cy.wait(500);
+    cy.get('body').then(($body) => {
+      expect($body.find('select[aria-label="Visibility"]').length).to.equal(0);
+      expect($body.text()).not.to.include('Fixture excluded');
+    });
+    cy.wait('@freshIdentity');
+    cy.get('select[aria-label="Visibility"]').should('not.exist');
+    cy.contains('Fixture excluded').should('not.exist');
+  });
+});

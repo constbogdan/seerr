@@ -134,6 +134,20 @@ include visibility, source, Blocklist or user context. Null is unknown. A valid
 zero or empty genre list is not unknown. A normalized, versioned filter
 fingerprint on each anchor prevents outdated evaluations from being served as
 current. Settings changes recalculate from stored facts in bounded local batches.
+An administrator's semantic content-filter change is saved with an internal
+pending marker and is then reclassified locally, across as many bounded batches
+as necessary, before the save returns success. Reordering or duplicating the
+same selections does not cause reclassification. This work does not ingest
+releases or fetch TMDB metadata. While the transition is in progress, enabled
+Fresh browsing returns 503 and membership is unknown rather than presenting a
+misleading empty result. If local work fails or exceeds its budget after the
+settings were persisted, the save reports failure but the new settings remain
+saved; the marker survives restart and the existing scheduled Fresh job retries
+local classification. The job clears the marker only after all active anchors
+have the current fingerprint. Settings persistence and database writes are
+separate operations, not a single atomic transaction. Contained or disabled
+scheduled work can delay automatic recovery; an administrator may retry the
+same settings save after the underlying failure has been resolved.
 An in-flight run is cancelled when source, credentials, visibility or effective
 content filters change; a superseded source page is not committed. Equivalent
 reordering of filter selections does not cause cancellation.
@@ -185,6 +199,27 @@ or completion indicator. Detailed source counts and pending work remain availabl
 only through administrator synchronization diagnostics and batch logs.
 
 ## UI and API
+
+### Administrator visibility
+
+Fresh administrators can select Included, Excluded, Unknown or All on the
+existing Fresh page. `GET /api/v1/fresh?visibility=...` defaults to Included;
+the other three values require the same administrator permission as Fresh
+settings. Ordinary users cannot request them. Responses are private and not
+stored in HTTP caches. Existing clients need not send this parameter.
+
+Included is the ordinary eligible feed. Excluded contains conclusive failures
+of the current content filters; Unknown contains indeterminate decisions,
+including stale fingerprints or unavailable required facts. With no active
+content filters, all otherwise eligible titles are Included. All is their
+union. Every view retains source, visibility-window and typed blocklist bounds;
+season events reactivate their series but do not produce separate cards.
+During immediate filter reclassification, the existing read guard applies to
+all views. `itemCount` counts the selected visibility before category and media
+type filters, while `totalResults` counts their intersection. The same SQL
+statement obtains counts and the ordered page. Only the selected page receives
+normal shared presentation enrichment. The API does not expose per-title
+exclusion reasons; preview and manual overrides remain future work.
 
 ### Persisted Animation and Documentary categories
 

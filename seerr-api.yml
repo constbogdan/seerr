@@ -8522,6 +8522,16 @@ paths:
         - search
       parameters:
         - in: query
+          name: visibility
+          description: >-
+            Fresh content-filter classification. Omission defaults to included;
+            excluded, unknown and all require administrator permission. Source,
+            active-window and global blocklist restrictions always apply.
+          schema:
+            type: string
+            enum: [included, excluded, unknown, all]
+            default: included
+        - in: query
           name: category
           description: Persisted cross-media classification, intersected with mediaType. Unknown classifications are excluded. Omit for existing media-type behavior.
           schema:
