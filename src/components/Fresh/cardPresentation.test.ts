@@ -229,7 +229,7 @@ const render = (child: ReactNode, locale = 'en') =>
   );
 
 describe('Fresh ratings and shared card integration', () => {
-  it('scopes administrative visibility to the current user, resets pages and hides it on permission loss', async () => {
+  it('keeps visibility available during revalidation and scopes feeds to the current user', async () => {
     const { default: Fresh } = await import('./index');
     try {
       routeQuery = { visibility: 'excluded', sort: 'oldest', mediaType: 'tv' };
@@ -238,7 +238,7 @@ describe('Fresh ratings and shared card integration', () => {
       assert.equal(visibilityControl.value, 'excluded');
       assert.equal(
         discoverPageKey(0, null),
-        '/api/v1/fresh?page=1&mediaType=tv&sort=oldest&visibility=excluded#fresh-admin-1'
+        '/api/v1/fresh?page=1&mediaType=tv&sort=oldest&visibility=excluded#fresh-user-1'
       );
       visibilityControl.onChange({
         target: { value: 'unknown' },
@@ -250,25 +250,25 @@ describe('Fresh ratings and shared card integration', () => {
       });
       viewerId = 2;
       render(createElement(Fresh));
-      assert.match(discoverPageKey(0, null)!, /#fresh-admin-2$/);
+      assert.match(discoverPageKey(0, null)!, /#fresh-user-2$/);
       identityValidating = true;
       markup = render(createElement(Fresh));
-      assert.doesNotMatch(markup, /aria-label="Visibility"/);
+      assert.match(markup, /aria-label="Visibility"/);
       assert.equal(
         discoverPageKey(0, null),
-        '/api/v1/fresh?page=1&mediaType=tv&sort=oldest'
+        '/api/v1/fresh?page=1&mediaType=tv&sort=oldest&visibility=excluded#fresh-user-2'
       );
       identityValidating = false;
       fetchError = new Error('permission revoked');
       markup = render(createElement(Fresh));
-      assert.match(markup, /Fresh is temporarily unavailable/);
+      assert.match(markup, /Visibility/);
       fetchError = undefined;
       admin = false;
       markup = render(createElement(Fresh));
-      assert.doesNotMatch(markup, /aria-label="Visibility"/);
+      assert.match(markup, /aria-label="Visibility"/);
       assert.equal(
         discoverPageKey(0, null),
-        '/api/v1/fresh?page=1&mediaType=tv&sort=oldest'
+        '/api/v1/fresh?page=1&mediaType=tv&sort=oldest&visibility=excluded#fresh-user-2'
       );
     } finally {
       admin = true;
@@ -309,7 +309,7 @@ describe('Fresh ratings and shared card integration', () => {
         assert.equal(mediaControl.value, category);
         assert.equal(
           discoverPageKey(0, null),
-          `/api/v1/fresh?page=1&mediaType=all&sort=oldest&category=${category}`
+          `/api/v1/fresh?page=1&mediaType=all&sort=oldest&category=${category}#fresh-user-1`
         );
         mediaControl.onChange('movie');
         assert.deepEqual(queryChanges.at(-1), {
@@ -401,11 +401,11 @@ describe('Fresh ratings and shared card integration', () => {
         assert.equal(sortControl.value, sort);
         assert.equal(
           discoverPageKey(0, null),
-          `/api/v1/fresh?page=1&mediaType=tv&sort=${sort}`
+          `/api/v1/fresh?page=1&mediaType=tv&sort=${sort}#fresh-user-1`
         );
         assert.equal(
           discoverPageKey(1, { totalPages: 3 }),
-          `/api/v1/fresh?page=2&mediaType=tv&sort=${sort}`
+          `/api/v1/fresh?page=2&mediaType=tv&sort=${sort}#fresh-user-1`
         );
         assert.equal(discoverPageKey(3, { totalPages: 3 }), null);
         assert.notEqual(
@@ -437,7 +437,7 @@ describe('Fresh ratings and shared card integration', () => {
       render(createElement(Fresh));
       assert.equal(
         discoverPageKey(0, null),
-        '/api/v1/fresh?page=1&mediaType=all&sort=freshest'
+        '/api/v1/fresh?page=1&mediaType=all&sort=freshest#fresh-user-1'
       );
       render(createElement(FreshSlider));
       assert.equal(

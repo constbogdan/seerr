@@ -1,6 +1,8 @@
 import TheMovieDb from '@server/api/themoviedb';
 import {
+  FreshPermanentAbsenceCache,
   freshPresentationKey,
+  isFreshPermanentlyUnavailable,
   type FreshPresentationOutcome,
   type FreshProviderPresentation,
 } from '@server/lib/fresh/presentation';
@@ -20,6 +22,8 @@ type Row = {
   voteAverage: number | null;
   voteCount: string | number | null;
 };
+
+const absentPresentations = new FreshPermanentAbsenceCache();
 
 /** Enrichment happens only after the database has selected the page. */
 export const resolveFreshCatalogPresentation = async (
@@ -73,11 +77,19 @@ export const resolveFreshCatalogPresentation = async (
     return { identity, metadata };
   });
   let failures = 0;
-  const values = await enrichCatalogPage(inputs, provider, {
+  const cachedProvider: CatalogSummaryProvider = {
+    getMediaSummary: (type, id, signal, language) =>
+      absentPresentations.has(`${language}:${type}:${id}`)
+        ? Promise.resolve(undefined)
+        : provider.getMediaSummary(type, id, signal, language),
+  };
+  const values = await enrichCatalogPage(inputs, cachedProvider, {
     locale,
     required: ['overview', 'posterPath', 'backdropPath', 'date'],
     timeoutMs: 12000,
-    onFailure: () => {
+    onFailure: (identity, error) => {
+      if (isFreshPermanentlyUnavailable(error, identity))
+        absentPresentations.add(`${locale}:${freshPresentationKey(identity)}`);
       failures++;
     },
   });

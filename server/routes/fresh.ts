@@ -21,7 +21,6 @@ import {
 import { freshContentFilterFingerprint } from '@server/lib/fresh/queryFacts';
 import freshService from '@server/lib/fresh/service';
 import { isFreshMetricSort, type FreshSort } from '@server/lib/fresh/types';
-import { Permission } from '@server/lib/permissions';
 import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
 import { mapMovieResult, mapTvResult } from '@server/models/Search';
@@ -41,7 +40,7 @@ export const createFreshRoutes = ({
 } = {}) => {
   const freshRoutes = Router();
   freshRoutes.get('/', async (req, res, next) => {
-    // Administrative catalogs must never enter a shared HTTP cache.
+    // Results include user-specific media state and must not enter shared caches.
     res.set('Cache-Control', 'private, no-store');
     const visibility = req.query.visibility ?? 'included';
     if (
@@ -49,11 +48,6 @@ export const createFreshRoutes = ({
       !['included', 'excluded', 'unknown', 'all'].includes(visibility)
     )
       return next({ status: 400, message: 'Invalid Fresh visibility.' });
-    if (visibility !== 'included' && !req.user?.hasPermission(Permission.ADMIN))
-      return next({
-        status: 403,
-        message: 'Administrator permission required.',
-      });
     const filterRevision = freshFilterReadRevision();
     if (filterRevision === undefined && readSettings().enabled)
       return next({ status: 503, message: 'Fresh filters are being updated.' });

@@ -1,5 +1,6 @@
 import TheMovieDb from '@server/api/themoviedb';
 import { resolveFreshCatalogPresentation } from '@server/lib/fresh/catalogPresentation';
+import { AxiosError } from 'axios';
 import assert from 'node:assert/strict';
 import { it, mock } from 'node:test';
 
@@ -90,4 +91,47 @@ it('reuses the established TMDb cache for a warm selected-page repeat', async ()
   } finally {
     http.mock.restore();
   }
+});
+
+it('avoids repeated exact 404s without caching transient or cross-locale failures', async () => {
+  const rows = [98331763, 98331764].map((id) => ({
+    mediaType: 'movie' as const,
+    tmdbId: id,
+    title: 'Synthetic',
+    genreIds: '[]',
+    originalLanguage: 'en',
+    voteAverage: 7,
+    voteCount: 1,
+  }));
+  const calls: string[] = [];
+  const provider = {
+    getMediaSummary: async (
+      _type: 'movie' | 'tv',
+      id: number,
+      _signal?: AbortSignal,
+      language?: string
+    ) => {
+      calls.push(`${language}:${id}`);
+      if (id === 98331764) throw new Error('transient');
+      throw new AxiosError(
+        'missing',
+        undefined,
+        { url: `/movie/${id}`, headers: {} as never },
+        undefined,
+        {
+          status: 404,
+          statusText: 'Not Found',
+          headers: {},
+          config: { headers: {} as never },
+          data: { status_code: 34 },
+        }
+      );
+    },
+  };
+  await resolveFreshCatalogPresentation(rows, 'en', provider);
+  await resolveFreshCatalogPresentation(rows, 'en', provider);
+  await resolveFreshCatalogPresentation(rows, 'fr', provider);
+  assert.equal(calls.filter((call) => call === 'en:98331763').length, 1);
+  assert.equal(calls.filter((call) => call === 'en:98331764').length, 2);
+  assert.equal(calls.filter((call) => call === 'fr:98331763').length, 1);
 });
