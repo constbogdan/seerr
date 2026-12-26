@@ -8525,7 +8525,7 @@ paths:
           name: visibility
           description: >-
             Fresh content-filter classification. Omission defaults to included;
-            excluded, unknown and all require administrator permission. Source,
+            all views require the existing Fresh browsing authorization. Source,
             active-window and global blocklist restrictions always apply.
           schema:
             type: string

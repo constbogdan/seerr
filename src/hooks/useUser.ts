@@ -42,7 +42,6 @@ export interface UserSettings {
 interface UserHookResponse {
   user?: User;
   loading: boolean;
-  isValidating: boolean;
   error: string;
   revalidate: (
     data?: User | Promise<User> | MutatorCallback<User> | undefined,
@@ -66,7 +65,6 @@ export const useUser = ({
   const {
     data,
     error,
-    isValidating,
     mutate: revalidate,
   } = useSWR<User>(id ? `/api/v1/user/${id}` : `/api/v1/auth/me`, {
     fallbackData: initialData,
@@ -88,7 +86,6 @@ export const useUser = ({
   return {
     user: data,
     loading: !data && !error,
-    isValidating,
     error,
     hasPermission: checkPermission,
     revalidate,

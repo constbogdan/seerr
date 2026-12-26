@@ -276,21 +276,29 @@ describe('Fresh V2 API contract', () => {
       .get('/api/v1/settings/fresh')
       .set('x-test-role', 'user');
     assert.equal(unauthorized.status, 403, JSON.stringify(unauthorized.body));
+    for (const [method, path] of [
+      ['put', '/api/v1/settings/fresh'],
+      ['get', '/api/v1/settings/fresh/status'],
+      ['post', '/api/v1/settings/fresh/filters'],
+    ] as const) {
+      const response = await request(app())
+        [method](path)
+        .set('x-test-role', 'user')
+        .send({ ...fixtureSettings, excludeGenreIds: [16], filterId: 99 });
+      assert.equal(response.status, 403, `${method} ${path}`);
+    }
   });
 
-  it('restricts non-included visibility to administrators and rejects ambiguous values', async () => {
+  it('allows authenticated users all visibility views and rejects ambiguous values', async () => {
     const server = app();
     for (const value of ['excluded', 'unknown', 'all']) {
-      const denied = await request(server)
-        .get(`/api/v1/fresh?visibility=${value}`)
-        .set('x-test-role', 'user');
-      assert.equal(denied.status, 403, value);
-      assert.ok(!JSON.stringify(denied.body).includes('results'));
-      const allowed = await request(server)
-        .get(`/api/v1/fresh?visibility=${value}`)
-        .set('x-test-role', 'admin');
-      assert.equal(allowed.status, 200, JSON.stringify(allowed.body));
-      assert.match(allowed.headers['cache-control'], /no-store/);
+      for (const role of ['user', 'admin']) {
+        const allowed = await request(server)
+          .get(`/api/v1/fresh?visibility=${value}`)
+          .set('x-test-role', role);
+        assert.equal(allowed.status, 200, JSON.stringify(allowed.body));
+        assert.match(allowed.headers['cache-control'], /no-store/);
+      }
     }
     for (const query of ['', '?visibility=included']) {
       const response = await request(server)

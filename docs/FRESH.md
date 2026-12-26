@@ -200,13 +200,16 @@ only through administrator synchronization diagnostics and batch logs.
 
 ## UI and API
 
-### Administrator visibility
+### Browsing visibility
 
-Fresh administrators can select Included, Excluded, Unknown or All on the
+Authenticated Fresh users can select Included, Excluded, Unknown or All on the
 existing Fresh page. `GET /api/v1/fresh?visibility=...` defaults to Included;
-the other three values require the same administrator permission as Fresh
-settings. Ordinary users cannot request them. Responses are private and not
-stored in HTTP caches. Existing clients need not send this parameter.
+all four views use the same browsing authorization. Changing Fresh settings,
+filters, source configuration and synchronization remains administrator-only.
+Responses are private and not stored in HTTP caches. Existing clients need not
+send this parameter. Client-side feed keys include the authenticated user to
+separate request and Watchlist state; ordinary focus changes do not discard the
+selected visibility or cached feed.
 
 Included is the ordinary eligible feed. Excluded contains conclusive failures
 of the current content filters; Unknown contains indeterminate decisions,
